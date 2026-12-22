@@ -3,16 +3,17 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>隱私權政策 — C&R OD Sync</title>
+<title>隱私權政策 — OD Sync</title>
 <style>body{font-family:system-ui,sans-serif;max-width:760px;margin:2rem auto;padding:0 1rem;line-height:1.7;color:#222}h1{font-size:1.5rem}h2{font-size:1.15rem;margin-top:1.6rem}</style>
 </head>
 <body>
-<h1>隱私權政策 — C&R OD Sync</h1>
-<p>最後更新：2026-12-16</p>
+<h1>隱私權政策 — OD Sync</h1>
+<p>最後更新：2026-12-22</p>
 
 <h2>這個外掛做什麼</h2>
-<p>C&R OD Sync 是 Obsidian 的社群外掛，將使用者 vault 內的筆記與附件，
-同步到使用者自己的 Google Drive 或 OneDrive 帳號，讓多台設備共用同一個 vault。</p>
+<p>OD Sync 是 C&amp;R Studio 開發的 Obsidian 社群外掛，將使用者 vault 內的筆記與附件，
+同步到使用者自己的 Google Drive 或 OneDrive 帳號，讓多台設備共用同一個 vault。
+官網：<a href="https://odsync.cnrstudio.cc">odsync.cnrstudio.cc</a></p>
 
 <h2>資料流向</h2>
 <ul>
@@ -21,20 +22,27 @@
 <li>不收集個人資料、無分析追蹤、無廣告。</li>
 </ul>
 
-<h2>Google Drive 權限範圍</h2>
-<p>使用 <code>https://www.googleapis.com/auth/drive.file</code> 範圍：
+<h2>Google Drive 授權方式（共用授權 app）</h2>
+<p>Google Drive 一鍵登入使用開發者 C&amp;R Studio 註冊的共用 OAuth 授權 app
+（「OD Sync」）取得使用者同意，使用者不需要自行建立 Google Cloud 專案。
+授權範圍僅 <code>https://www.googleapis.com/auth/drive.file</code>：
 外掛只能存取自己建立的檔案（同步資料夾、筆記副本、同步清單），
 無法讀取使用者 Google Drive 中的其他檔案。</p>
+<p>使用者也可以在外掛進階設定改用自己註冊的 OAuth 憑證（BYOK），
+授權範圍相同。</p>
 
 <h2>OneDrive 權限範圍</h2>
 <p>使用 Microsoft Graph 委派權限 <code>Files.ReadWrite.AppFolder</code>：
-檔案存在應用程式專屬資料夾，無法存取使用者 OneDrive 的其他檔案。</p>
+檔案存在應用程式專屬資料夾，無法存取使用者 OneDrive 的其他檔案。
+OneDrive 授權使用使用者自行註冊的 Azure 應用程式。</p>
 
 <h2>憑證儲存</h2>
-<p>OAuth Client ID、Client Secret 與 refresh token 由使用者自行提供，
-只儲存在使用者本機 vault 的外掛設定檔（data.json），不會傳送給開發者。</p>
+<p>授權取得的 refresh token 只儲存在使用者本機 vault 的外掛設定檔
+（data.json），不會傳送給開發者；開發者沒有伺服器接收 token，
+也無法存取使用者的筆記。若使用者選用自備憑證（BYOK），
+其 Client ID 與 Client Secret 同樣只存本機 data.json。</p>
 
-<h2>刪除資料</h2>
+<h2>刪除資料與撤銷授權</h2>
 <p>使用者可隨時在 Google Drive / OneDrive 刪除同步資料夾，
 並在 Google 帳號「第三方存取權」或 Microsoft 帳號權限頁撤銷授權，
 外掛即無法再存取任何資料。</p>

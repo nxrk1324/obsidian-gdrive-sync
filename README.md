@@ -1,14 +1,16 @@
-# C&R OD Sync
+# OD Sync
 
 把 Obsidian vault 同步到你自己的 **Google Drive** 或 **OneDrive**，多設備共用同一個庫。
 免費、無第三方伺服器、資料只存在你自己的雲端帳號。
+由 **C&R Studio** 開發，官網：<https://odsync.cnrstudio.cc>
 
 > English summary: Sync your Obsidian vault to your own Google Drive or OneDrive
 > across devices. Full-scan SHA-256 three-way diff (external edits are detected,
 > non-empty vaults can be adopted), transactional journal with crash resume,
 > three-way Markdown merge, conflict copies that don't proliferate, tombstone
-> deletes. Bring your own OAuth credentials; no third-party server ever sees
-> your notes. Not real-time collaboration — see Limitations.
+> deletes. One-click Google sign-in (shared developer OAuth app) or bring your
+> own credentials; no third-party server ever sees your notes.
+> Not real-time collaboration — see Limitations.
 
 ## 功能
 
@@ -40,48 +42,45 @@
 
 ### 社群外掛目錄
 
-設定 → 社群外掛 → 瀏覽 → 搜尋「C&R OD Sync」→ 安裝並啟用。
+設定 → 社群外掛 → 瀏覽 → 搜尋「OD Sync」→ 安裝並啟用。
 （目錄審查通過後可用；在此之前請用 BRAT 或手動安裝。）
 
 ### BRAT（推薦，測試版）
 
 1. 在 Obsidian 社群外掛安裝並啟用 BRAT。
 2. BRAT 設定 → Add Beta plugin → 填入 `nxrk1324/obsidian-gdrive-sync`。
-3. 在社群外掛清單啟用「C&R OD Sync」。
+3. 在社群外掛清單啟用「OD Sync」。
 
 ### 手動安裝
 
 1. 從 GitHub Releases 下載 `main.js`、`manifest.json`（與 `styles.css` 若有）。
 2. 放到 `<vault>/.obsidian/plugins/cnr-od-sync/`。
-3. 重新載入 Obsidian，在社群外掛啟用「C&R OD Sync」。
+3. 重新載入 Obsidian，在社群外掛啟用「OD Sync」。
 
 > 從舊版升級：外掛 id 已改為 `cnr-od-sync`，
 > 資料夾需改名為 `.obsidian/plugins/cnr-od-sync/`，原 `data.json`
 > （含你填的憑證）一併搬過去，不要刪除，設定會保留。
 
-## 設定（幾步完成，不跑腳本）
+## 設定（一鍵登入，不用建專案）
 
-使用你自己的 OAuth 憑證（BYOK），登入在外掛設定頁內完成，
-不用下載或執行任何腳本、不用碰 refresh token。
-設定頁有逐步精靈，每步附直達連結，照著按即可。
+### Google Drive（一鍵登入，預設）
 
-### Google Drive（5 步，一次設定）
+1. 安裝並啟用外掛（見上方安裝）。
+2. 開啟外掛設定，確認 Google Drive 目標已啟用。
+3. 按 **Sign in with Google**：外掛顯示一組短碼並開啟
+   google.com/device，貼上代碼、用你自己的 Google 帳號登入並按同意。
+4. 完成。按 **Sync now**（或等開啟時自動拉取）開始同步；
+   Drive 資料夾首次同步自動建立。
 
-1. 設定頁 Step 1 連結建 Google Cloud 專案。
-2. Step 2 連結啟用 **Google Drive API**。
-3. Step 3 連結設 OAuth 同意畫面：External、加入 `drive.file` scope
-   （只能碰外掛自己建的檔案），並 **Publish app（In production）**，
-   否則登入 7 天過期。不要上傳標誌，會觸發品牌審查。
-4. Step 4 連結建立 OAuth 用戶端，類型選
-   **「TVs and Limited Input devices」**，把 Client ID 與 Secret
-   貼回外掛設定。
-5. 按 **Sign in with Google**：外掛顯示一組短碼並開啟
-   google.com/device，貼上代碼、本人登入按同意，完成。
-   登入憑證自動存本機 `data.json`，之後不用再登入。
+不用建立 Google Cloud 專案、不用貼任何憑證。授權用的是開發者
+C&R Studio 註冊的共用 OAuth app（「OD Sync」），你同意的是讓這個
+app 以 `drive.file` 範圍存取外掛自己建立的檔案（見下方揭露）；
+登入 token 只存在你本機 vault 的 `data.json`，不經過開發者伺服器
+（沒有開發者伺服器）。
 
-Drive 資料夾首次同步自動建立，ID 會回填設定。
+### OneDrive
 
-### OneDrive（4 步）
+OneDrive 目前仍需自備 Azure 應用程式（設定頁 Advanced 區有逐步精靈）：
 
 1. 設定頁連結到 Azure App registrations 建應用程式
    （個人＋組織帳戶）。
@@ -91,6 +90,25 @@ Drive 資料夾首次同步自動建立，ID 會回填設定。
 3. 把 Application (client) ID 貼回外掛設定（不用 secret）。
 4. 按 **Sign in with Microsoft**，在開啟的頁面輸入顯示的代碼，完成。
    Tenant 填 `common`（個人＋工作）或 `consumers`（純個人）。
+
+### 進階：自備 Google OAuth 憑證（BYOK）
+
+不想用共用授權 app 的使用者，可以改用自己的 Google Cloud 專案：
+設定頁展開 **Advanced: use my own Google OAuth client (BYOK)**，
+打開「Use my own OAuth client」，照精靈 5 步做：
+
+1. 建 Google Cloud 專案。
+2. 啟用 **Google Drive API**。
+3. OAuth 同意畫面：External、加入 `drive.file` scope，並
+   **Publish app（In production）**，否則登入 7 天過期。
+   不要上傳標誌，會觸發品牌審查。
+4. 建立 OAuth 用戶端，類型選 **「TVs and Limited Input devices」**，
+   把 Client ID 與 Secret 貼回外掛設定。
+5. 按 **Sign in with Google**，輸入顯示的代碼並同意，完成。
+
+從舊版（自備憑證）升級的使用者：原有登入會自動保留、繼續用你自己的
+憑證，不會被切換到共用 app；想改用一鍵登入，關閉 Advanced 裡的
+「Use my own OAuth client」後再按一次 Sign in 即可。
 
 > 進階備援：設定頁仍保留 Refresh token 手動欄位，
 > 一般使用者不需要填，Sign in 會自動填入。
@@ -117,7 +135,8 @@ Obsidian 外掛跑在單一 vault 內，天生只能管自己那個庫。
 - **不是即時協作**：檔案同步搬的是整份檔案，兩個人同時改同一行
   仍需人工拼。輪詢 1 分鐘＋編輯後自動推送，接力編輯延遲約秒到一分鐘。
 - Obsidian 關閉時不同步；iOS 背景不執行同步，開啟 app 時拉取。
-- 目前需自備 OAuth 憑證（見設定）；共用授權 app 規劃中。
+- Google Drive 預設一鍵登入（共用授權 app）；OneDrive 仍需自備
+  Azure 應用程式（見設定）。
 
 ## 隱私
 
@@ -126,8 +145,10 @@ Obsidian 外掛跑在單一 vault 內，天生只能管自己那個庫。
 - Google Drive 使用 `drive.file` 範圍：外掛只能存取自己建立的檔案，
   看不到你 Drive 裡其他檔案。
 - OneDrive 使用 app folder：檔案存在專屬資料夾，碰不到其他檔案。
-- 憑證與 refresh token 只存在本機 vault 的 `data.json`。
-- 詳細說明見[隱私權政策](docs/privacy.html)。
+- Google 一鍵登入用開發者 C&R Studio 的共用授權 app 取得你的同意；
+  refresh token 只存在本機 vault 的 `data.json`，不傳給開發者，
+  開發者沒有伺服器、看不到你的 token 與筆記。
+- 詳細說明見[隱私權政策](https://odsync.cnrstudio.cc/privacy.html)。
 
 ## Disclosures（揭露）
 
@@ -135,9 +156,16 @@ Obsidian 外掛跑在單一 vault 內，天生只能管自己那個庫。
   `www.googleapis.com`，Drive API）與 Microsoft（`login.microsoftonline.com`、
   `graph.microsoft.com`，OneDrive/Graph API），依你啟用的同步目標而定。
   不連線到開發者或任何第三方伺服器。
-- **自備憑證（BYOK）**：需你自己建立 Google Cloud / Azure 應用程式並提供
-  OAuth Client ID（Google 另需 Client Secret），登入在外掛內以裝置代碼流程完成。憑證只儲存在本機 vault 的
-  外掛設定檔 `data.json`，不會傳送給開發者。
+- **共用授權 app（一鍵登入）**：Google Drive 預設使用開發者 C&R Studio
+  註冊的共用 OAuth app（「OD Sync」）進行授權，你不需要建立自己的
+  Google Cloud 專案。授權範圍只有 `drive.file`；你的 refresh token
+  只儲存在本機 vault 的外掛設定檔 `data.json`，不會傳送給開發者，
+  外掛不連線到任何開發者伺服器。你可隨時在 Google 帳號的第三方
+  存取權頁面撤銷授權。
+- **自備憑證（BYOK，進階選項）**：也可以改用你自己建立的
+  Google Cloud / Azure 應用程式並提供 OAuth Client ID（Google 另需
+  Client Secret），登入同樣在外掛內以裝置代碼流程完成，憑證只存本機
+  `data.json`。OneDrive 目前僅支援此方式。
 - **資料流向**：筆記與附件只在你的設備與你自己的 Google Drive / OneDrive
   之間傳輸；開發者不接收、不儲存、不分析任何使用者資料，無追蹤、無廣告。
 - **付費功能**：無。本外掛完全免費，沒有付費版或訂閱。
@@ -163,6 +191,7 @@ src/merge.ts     三方合併（段落合併 / 尾端追加 / 同行衝突）
 src/debounce.ts  編輯後自動推送的 debounce
 src/main.ts      Obsidian 外掛殼：設定、指令、輪詢、自動推送
 src/deviceflow.ts 裝置代碼登入（Google/Microsoft），設定精靈在 main.ts
+src/shared-client.ts 共用一鍵登入 OAuth client（內嵌）與 BYOK 選擇邏輯
 tests/           mock 測試
 ```
 

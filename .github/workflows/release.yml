@@ -28,4 +28,4 @@ jobs:
           [ -f styles.css ] && assets+=(styles.css)
           gh release create "$tag" "${assets[@]}" \
             --title="$tag" \
-            --notes="C&R OD Sync $tag"
+            --notes="OD Sync $tag"
