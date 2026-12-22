@@ -189,6 +189,10 @@ separate. Accounts may be shared or different per vault.
 - **Data flow**: notes and attachments move only between your devices and
   your own Google Drive / OneDrive. The developer receives, stores and
   analyses no user data. No tracking, no ads.
+- **Clipboard access**: write-only, and only when you press the
+  "Copy code & open page" button during sign-in. It copies the
+  short device sign-in code shown on screen so you can paste it on the
+  Google/Microsoft sign-in page. The plugin never reads your clipboard.
 - **Paid features**: none. The plugin is completely free; there is no paid
   tier or subscription.
 - **Scopes**: Google `drive.file` (only files the plugin created);
