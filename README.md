@@ -38,20 +38,25 @@
 
 ## 安裝
 
+### 社群外掛目錄
+
+設定 → 社群外掛 → 瀏覽 → 搜尋「C&R OD Sync」→ 安裝並啟用。
+（目錄審查通過後可用；在此之前請用 BRAT 或手動安裝。）
+
 ### BRAT（推薦，測試版）
 
 1. 在 Obsidian 社群外掛安裝並啟用 BRAT。
-2. BRAT 設定 → Add Beta plugin → 填入本 repo 網址。
+2. BRAT 設定 → Add Beta plugin → 填入 `nxrk1324/obsidian-gdrive-sync`。
 3. 在社群外掛清單啟用「C&R OD Sync」。
 
 ### 手動安裝
 
 1. 從 GitHub Releases 下載 `main.js`、`manifest.json`（與 `styles.css` 若有）。
-2. 放到 `<vault>/.obsidian/plugins/drive-sync/`。
+2. 放到 `<vault>/.obsidian/plugins/cnr-od-sync/`。
 3. 重新載入 Obsidian，在社群外掛啟用「C&R OD Sync」。
 
-> 從舊原型（`gdrive-sync-prototype`）升級：外掛 id 已改為 `drive-sync`，
-> 資料夾需改名為 `.obsidian/plugins/drive-sync/`，原 `data.json`
+> 從舊版升級：外掛 id 已改為 `cnr-od-sync`，
+> 資料夾需改名為 `.obsidian/plugins/cnr-od-sync/`，原 `data.json`
 > （含你填的憑證）一併搬過去，不要刪除，設定會保留。
 
 ## 設定（自備 OAuth 憑證）
@@ -120,6 +125,21 @@ Obsidian 外掛跑在單一 vault 內，天生只能管自己那個庫。
 - OneDrive 使用 app folder：檔案存在專屬資料夾，碰不到其他檔案。
 - 憑證與 refresh token 只存在本機 vault 的 `data.json`。
 - 詳細說明見[隱私權政策](docs/privacy.html)。
+
+## Disclosures（揭露）
+
+- **網路連線**：外掛只連線到 Google（`oauth2.googleapis.com`、
+  `www.googleapis.com`，Drive API）與 Microsoft（`login.microsoftonline.com`、
+  `graph.microsoft.com`，OneDrive/Graph API），依你啟用的同步目標而定。
+  不連線到開發者或任何第三方伺服器。
+- **自備憑證（BYOK）**：需你自己建立 Google Cloud / Azure 應用程式並提供
+  OAuth Client ID、Client Secret 與 refresh token。憑證只儲存在本機 vault 的
+  外掛設定檔 `data.json`，不會傳送給開發者。
+- **資料流向**：筆記與附件只在你的設備與你自己的 Google Drive / OneDrive
+  之間傳輸；開發者不接收、不儲存、不分析任何使用者資料，無追蹤、無廣告。
+- **付費功能**：無。本外掛完全免費，沒有付費版或訂閱。
+- **權限範圍**：Google 使用 `drive.file`（只能存取外掛自己建立的檔案）；
+  OneDrive 使用 `Files.ReadWrite.AppFolder`（只能存取應用程式專屬資料夾）。
 
 ## 開發
 

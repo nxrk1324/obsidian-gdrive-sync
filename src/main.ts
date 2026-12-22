@@ -72,7 +72,7 @@ const DEFAULT_SETTINGS: Settings = {
 };
 
 class VaultLocalStore implements LocalStore {
-  constructor(private app: App) {}
+  constructor(private app: App, private pluginId: string) {}
 
   private get adapter() {
     return this.app.vault.adapter;
@@ -107,7 +107,7 @@ class VaultLocalStore implements LocalStore {
   }
 
   private statePath(name: string): string {
-    return `.obsidian/plugins/gdrive-sync-prototype/${name}`;
+    return `${this.app.vault.configDir}/plugins/${this.pluginId}/${name}`;
   }
 
   async readState(name: string): Promise<string | null> {
@@ -212,7 +212,7 @@ export default class GDriveSyncPlugin extends Plugin {
                 target.folderId = folderId;
                 await this.saveData(this.settings);
               });
-        const engine = new SyncEngine(new VaultLocalStore(this.app), remote, {
+        const engine = new SyncEngine(new VaultLocalStore(this.app, this.manifest.id), remote, {
           targetId: target.id,
           deviceName: this.settings.deviceName,
           includeObsidianDir: this.settings.includeObsidianDir,
