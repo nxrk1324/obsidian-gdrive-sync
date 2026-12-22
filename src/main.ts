@@ -10,6 +10,11 @@ import { DriveRemoteStore } from "./drive";
 import { OneDriveRemoteStore } from "./onedrive";
 import type { StorageProvider } from "./provider";
 import { Debouncer } from "./debounce";
+import {
+  requestGoogleDeviceCode,
+  requestMicrosoftDeviceCode,
+  pollForRefreshToken,
+} from "./deviceflow";
 
 // One sync target = one Google account + one Drive folder.
 // Settings hold a list so multiple targets can be added later;
@@ -344,6 +349,67 @@ class SettingTab extends PluginSettingTab {
               this.display();
             }),
         );
+
+      // Setup wizard: few steps, links open the exact console pages.
+      const steps = containerEl.createEl("div");
+      const step = (text: string, href?: string, linkText?: string) => {
+        const li = steps.createEl("div", { text });
+        if (href) {
+          li.appendText(" ");
+          li.createEl("a", { text: linkText ?? "Open", href });
+        }
+      };
+      if (target.provider === "google-drive") {
+        step("Step 1: Create a Google Cloud project (once).", "https://console.cloud.google.com/projectcreate", "Create project");
+        step("Step 2: Enable the Google Drive API.", "https://console.cloud.google.com/apis/library/drive.googleapis.com", "Enable Drive API");
+        step("Step 3: OAuth consent screen: External, add scope drive.file, then Publish app (Production) so sign-in does not expire in 7 days.", "https://console.cloud.google.com/auth/overview", "Consent screen");
+        step("Step 4: Create an OAuth client of type \"TVs and Limited Input devices\", paste its Client ID and secret below.", "https://console.cloud.google.com/auth/clients", "Create client");
+        step("Step 5: Press Sign in with Google, enter the code shown, done.");
+      } else {
+        step("Step 1: Register an Azure app (personal + work accounts).", "https://portal.azure.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade", "App registrations");
+        step("Step 2: API permissions: add Microsoft Graph Files.ReadWrite.AppFolder + offline_access. Authentication: enable \"Allow public client flows\".");
+        step("Step 3: Paste the Application (client) ID below (no secret needed).");
+        step("Step 4: Press Sign in with Microsoft, enter the code shown, done.");
+      }
+      const statusEl = containerEl.createEl("div", {
+        text: target.refreshToken ? "Signed in. Press Sign in again to re-authorize." : "Not signed in yet.",
+      });
+      new Setting(containerEl)
+        .setName(target.provider === "google-drive" ? "Sign in with Google" : "Sign in with Microsoft")
+        .setDesc("Shows a short code; enter it in your browser. The plugin stores the sign-in automatically.")
+        .addButton((b) =>
+          b.setButtonText("Sign in").setCta().onClick(async () => {
+            if (!target.clientId || (target.provider === "google-drive" && !target.clientSecret)) {
+              new Notice("Paste Client ID" + (target.provider === "google-drive" ? " and secret" : "") + " first (step " + (target.provider === "google-drive" ? "4" : "3") + ").");
+              return;
+            }
+            b.setDisabled(true);
+            try {
+              const code = target.provider === "google-drive"
+                ? await requestGoogleDeviceCode(target.clientId)
+                : await requestMicrosoftDeviceCode(target.clientId, target.tenant);
+              statusEl.empty();
+              statusEl.appendText(`Enter this code at ${code.verificationUrl} : `);
+              statusEl.createEl("strong", { text: code.userCode });
+              const copyBtn = statusEl.createEl("button", { text: "Copy code & open page" });
+              copyBtn.onclick = async () => {
+                await navigator.clipboard.writeText(code.userCode).catch(() => {});
+                window.open(code.verificationUrl, "_blank");
+              };
+              window.open(code.verificationUrl, "_blank");
+              target.refreshToken = await pollForRefreshToken(target.provider, target, code);
+              await this.plugin.saveData(s);
+              statusEl.setText("Signed in. You can run Sync now.");
+              new Notice("C&R OD Sync: signed in.");
+              this.display();
+            } catch (e) {
+              statusEl.setText(`Sign-in failed: ${String(e)}`);
+              new Notice(`C&R OD Sync sign-in failed: ${String(e)}`);
+            } finally {
+              b.setDisabled(false);
+            }
+          }),
+        );
       const textField = (
         name: string,
         desc: string,
@@ -363,7 +429,7 @@ class SettingTab extends PluginSettingTab {
       };
       textField("Client ID", "From your own Google Cloud / Azure app.", "clientId");
       textField("Client secret", "Stored only in this vault's data.json.", "clientSecret", true);
-      textField("Refresh token", "Obtained once via OAuth consent (see README).", "refreshToken", true);
+      textField("Refresh token", "Advanced fallback. Normally filled automatically by Sign in above.", "refreshToken", true);
       if (target.provider === "google-drive") {
         textField("Drive folder name", "Created on first sync if folder ID is empty.", "folderName");
         textField("Drive folder ID", "Leave empty to auto-create; filled in after first sync.", "folderId");

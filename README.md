@@ -59,38 +59,41 @@
 > 資料夾需改名為 `.obsidian/plugins/cnr-od-sync/`，原 `data.json`
 > （含你填的憑證）一併搬過去，不要刪除，設定會保留。
 
-## 設定（自備 OAuth 憑證）
+## 設定（幾步完成，不跑腳本）
 
-目前版本使用你自己的 OAuth 憑證，token 只存本機 `data.json`，
-不經過任何第三方伺服器。圖文步驟見 [guide.html](guide.html)。
+使用你自己的 OAuth 憑證（BYOK），登入在外掛設定頁內完成，
+不用下載或執行任何腳本、不用碰 refresh token。
+設定頁有逐步精靈，每步附直達連結，照著按即可。
 
-### Google Drive
+### Google Drive（5 步，一次設定）
 
-1. Google Cloud Console 建專案，啟用 **Google Drive API**。
-2. OAuth 同意畫面：External，加入 `drive.file` scope
-   （只能碰外掛自己建的檔案，非敏感範圍，免付費安全評估）。
-   應用程式名稱不要含 Google 商標字樣，標誌上傳會觸發驗證審查。
-3. **發布應用程式**（Publish app → In production），
-   否則 Testing 狀態的 refresh token 7 天過期；
-   測試階段需把自己的帳號加入測試使用者才能授權。
-4. 建立 OAuth 用戶端（Desktop app），下載憑證 JSON。
-5. 本機跑 `py tools\get-google-refresh-token.py <憑證JSON路徑>`
-   （Windows；其他系統 `python3 tools/get-google-refresh-token.py <路徑>`），
-   瀏覽器開啟授權頁，本人登入按同意，refresh token 只顯示在終端機，
-   複製貼入外掛設定。工具只用 Python 標準函式庫，不寫入任何檔案。
-   拿到 token 後請刪除下載的憑證 JSON。
-6. Drive 資料夾首次同步自動建立，ID 會回填設定。
+1. 設定頁 Step 1 連結建 Google Cloud 專案。
+2. Step 2 連結啟用 **Google Drive API**。
+3. Step 3 連結設 OAuth 同意畫面：External、加入 `drive.file` scope
+   （只能碰外掛自己建的檔案），並 **Publish app（In production）**，
+   否則登入 7 天過期。不要上傳標誌，會觸發品牌審查。
+4. Step 4 連結建立 OAuth 用戶端，類型選
+   **「TVs and Limited Input devices」**，把 Client ID 與 Secret
+   貼回外掛設定。
+5. 按 **Sign in with Google**：外掛顯示一組短碼並開啟
+   google.com/device，貼上代碼、本人登入按同意，完成。
+   登入憑證自動存本機 `data.json`，之後不用再登入。
 
-### OneDrive
+Drive 資料夾首次同步自動建立，ID 會回填設定。
 
-1. Azure Portal → App registrations 建應用程式，
-   支援帳戶類型選個人＋組織帳戶（或依需求）。
-2. API 權限加入 Microsoft Graph 委派權限
-   `Files.ReadWrite.AppFolder` 與 `offline_access`。
+### OneDrive（4 步）
+
+1. 設定頁連結到 Azure App registrations 建應用程式
+   （個人＋組織帳戶）。
+2. API 權限加入 Microsoft Graph `Files.ReadWrite.AppFolder` 與
+   `offline_access`；Authentication 開啟 **Allow public client flows**。
    檔案存在 app folder，碰不到其他 OneDrive 檔案。
-3. Certificates & secrets 建 client secret（有到期日，需輪換）。
-4. 走授權流程取得 refresh token，填入外掛設定；
+3. 把 Application (client) ID 貼回外掛設定（不用 secret）。
+4. 按 **Sign in with Microsoft**，在開啟的頁面輸入顯示的代碼，完成。
    Tenant 填 `common`（個人＋工作）或 `consumers`（純個人）。
+
+> 進階備援：設定頁仍保留 Refresh token 手動欄位，
+> 一般使用者不需要填，Sign in 會自動填入。
 
 ### 多個 vault
 
@@ -133,7 +136,7 @@ Obsidian 外掛跑在單一 vault 內，天生只能管自己那個庫。
   `graph.microsoft.com`，OneDrive/Graph API），依你啟用的同步目標而定。
   不連線到開發者或任何第三方伺服器。
 - **自備憑證（BYOK）**：需你自己建立 Google Cloud / Azure 應用程式並提供
-  OAuth Client ID、Client Secret 與 refresh token。憑證只儲存在本機 vault 的
+  OAuth Client ID（Google 另需 Client Secret），登入在外掛內以裝置代碼流程完成。憑證只儲存在本機 vault 的
   外掛設定檔 `data.json`，不會傳送給開發者。
 - **資料流向**：筆記與附件只在你的設備與你自己的 Google Drive / OneDrive
   之間傳輸；開發者不接收、不儲存、不分析任何使用者資料，無追蹤、無廣告。
@@ -159,7 +162,7 @@ src/onedrive.ts  OneDrive 實作（Microsoft Graph，Files.ReadWrite.AppFolder�
 src/merge.ts     三方合併（段落合併 / 尾端追加 / 同行衝突）
 src/debounce.ts  編輯後自動推送的 debounce
 src/main.ts      Obsidian 外掛殼：設定、指令、輪詢、自動推送
-tools/           refresh token 取得工具（Python 標準函式庫）
+src/deviceflow.ts 裝置代碼登入（Google/Microsoft），設定精靈在 main.ts
 tests/           mock 測試
 ```
 

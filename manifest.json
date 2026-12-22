@@ -1,7 +1,7 @@
 {
   "id": "cnr-od-sync",
   "name": "C&R OD Sync",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "minAppVersion": "1.5.0",
   "description": "Sync this vault with your own Google Drive or OneDrive. Full-scan hash diff, transactional journal, three-way merge, conflict copies and tombstone deletes.",
   "author": "Kuo",
