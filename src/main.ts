@@ -1,10 +1,27 @@
 import {
   App,
+  Modal,
   Notice,
   Plugin,
   PluginSettingTab,
   Setting,
+  getLanguage,
 } from "obsidian";
+import {
+  makeTranslator,
+  resolveLanguage,
+  type Language,
+  type LanguageSetting,
+  type Translator,
+} from "./i18n";
+import { initialStatus, statusBarText, formatClock, type SyncStatus } from "./status";
+import {
+  findConflictPairs,
+  planResolution,
+  type ConflictPair,
+  type ResolutionChoice,
+} from "./conflicts";
+import { isTextPath } from "./merge";
 import { SyncEngine, type LocalStore } from "./engine";
 import { DriveRemoteStore } from "./drive";
 import { OneDriveRemoteStore } from "./onedrive";
@@ -37,6 +54,10 @@ interface SyncTarget {
 }
 
 interface Settings {
+  language: LanguageSetting;
+  /** Target ids whose first sync the user has confirmed (0.5.0 gate). */
+  firstSyncConfirmed: string[];
+  lastSyncAt: number;
   targets: SyncTarget[];
   deviceName: string;
   pollMinutes: number; // 1..30, slider in settings
@@ -48,6 +69,9 @@ interface Settings {
 }
 
 const DEFAULT_SETTINGS: Settings = {
+  language: "auto",
+  firstSyncConfirmed: [],
+  lastSyncAt: 0,
   targets: [
     {
       id: "google-drive",
@@ -145,28 +169,64 @@ export default class GDriveSyncPlugin extends Plugin {
   private pollTimer: number | null = null;
   private syncing = false;
   private autoPush = new Debouncer(10_000, () => void this.runSync("push"));
+  private statusBarEl: HTMLElement | null = null;
+  status: SyncStatus = { ...initialStatus };
+  /** Targets whose first-sync prompt was cancelled this session. */
+  private firstSyncDeclined = new Set<string>();
+
+  get lang(): Language {
+    let locale: string | undefined;
+    try {
+      locale = typeof getLanguage === "function" ? getLanguage() : undefined;
+    } catch {
+      locale = undefined;
+    }
+    return resolveLanguage(this.settings.language, locale);
+  }
+
+  get t(): Translator {
+    return makeTranslator(this.lang);
+  }
+
+  refreshStatusBar(): void {
+    if (!this.statusBarEl) return;
+    this.statusBarEl.setText(statusBarText(this.status, this.t));
+    this.statusBarEl.setAttr("title", this.t("statusTitle"));
+  }
+
+  async refreshConflictCount(): Promise<void> {
+    const files = await new VaultLocalStore(this.app, this.manifest.id).list();
+    this.status.conflictCount = findConflictPairs(files).length;
+    this.refreshStatusBar();
+  }
 
   async onload(): Promise<void> {
     this.settings = { ...DEFAULT_SETTINGS, ...(await this.loadData()) };
+    this.status.lastSyncAt = this.settings.lastSyncAt ?? 0;
     this.addSettingTab(new SettingTab(this.app, this));
+    this.statusBarEl = this.addStatusBarItem();
+    this.statusBarEl.addClass("od-sync-status");
+    this.statusBarEl.onClickEvent(() => new StatusModal(this.app, this).open());
+    this.refreshStatusBar();
+    void this.refreshConflictCount();
 
     this.addCommand({
       id: "pull-now",
-      name: "Pull now (from Google Drive)",
-      callback: () => void this.runSync("pull"),
+      name: this.t("pullNow"),
+      callback: () => void this.runSync("pull", true),
     });
     this.addCommand({
       id: "push-now",
-      name: "Push now (to Google Drive)",
-      callback: () => void this.runSync("push"),
+      name: this.t("pushNow"),
+      callback: () => void this.runSync("push", true),
     });
     this.addCommand({
       id: "sync-now",
-      name: "Sync now (full)",
-      callback: () => void this.runSync("full"),
+      name: this.t("syncNow"),
+      callback: () => void this.runSync("full", true),
     });
     this.addRibbonIcon("refresh-cw", "OD Sync", () =>
-      void this.runSync("full"),
+      void this.runSync("full", true),
     );
 
     this.autoPush.setDelay(this.settings.autoPushDelaySec * 1000);
@@ -203,21 +263,29 @@ export default class GDriveSyncPlugin extends Plugin {
     this.registerInterval(this.pollTimer);
   }
 
-  async runSync(mode: "full" | "pull" | "push"): Promise<void> {
+  async runSync(
+    mode: "full" | "pull" | "push",
+    manual = false,
+  ): Promise<void> {
     if (this.syncing) return;
-    const targets = this.settings.targets.filter((t) => {
-      if (!t.enabled || !t.refreshToken) return false;
+    const t = this.t;
+    const targets = this.settings.targets.filter((tg) => {
+      if (!tg.enabled || !tg.refreshToken) return false;
       // Google targets may run on the shared one-click client, in which
       // case the target itself holds no client ID.
-      return t.provider === "google-drive"
-        ? resolveGoogleCredentials(t).source !== "none"
-        : Boolean(t.clientId);
+      return tg.provider === "google-drive"
+        ? resolveGoogleCredentials(tg).source !== "none"
+        : Boolean(tg.clientId);
     });
     if (targets.length === 0) {
-      new Notice("OD Sync: sign in first (plugin settings).");
+      this.status.phase = "not-signed-in";
+      this.refreshStatusBar();
+      if (manual) new Notice(t("signInFirst"));
       return;
     }
     this.syncing = true;
+    this.status.phase = "syncing";
+    this.refreshStatusBar();
     try {
       for (const target of targets) {
         const creds =
@@ -238,17 +306,283 @@ export default class GDriveSyncPlugin extends Plugin {
           mode,
           onWarning: (msg) => new Notice(`OD Sync: ${msg}`),
         });
+
+        // First-sync gate (0.5.0): never touch files on a device that has
+        // not synced before until the user sees both counts and confirms.
+        // Devices that already have a base manifest (upgrades) pass silently.
+        if (!this.settings.firstSyncConfirmed.includes(target.id)) {
+          const preview = await engine.preview();
+          if (!preview.isFirstSync) {
+            this.settings.firstSyncConfirmed.push(target.id);
+            await this.saveData(this.settings);
+          } else if (preview.localCount === 0 && preview.remoteCount === 0) {
+            this.settings.firstSyncConfirmed.push(target.id);
+            await this.saveData(this.settings);
+          } else {
+            if (!manual && this.firstSyncDeclined.has(target.id)) continue;
+            const ok = await new FirstSyncModal(
+              this.app,
+              this,
+              target.provider,
+              preview,
+            ).ask();
+            if (!ok) {
+              this.firstSyncDeclined.add(target.id);
+              new Notice(t("firstSyncCancelled"));
+              continue;
+            }
+            this.settings.firstSyncConfirmed.push(target.id);
+            await this.saveData(this.settings);
+          }
+        }
+
         const { actions, resumed } = await engine.sync();
-        new Notice(
-          `${target.provider} (${mode}): ${actions.length} action(s)${resumed ? ", resumed journal" : ""}.`,
-        );
+        const line = t("syncDone", {
+          provider: target.provider,
+          mode,
+          count: actions.length,
+          resumed: resumed ? t("resumedJournal") : "",
+        });
+        this.status.lastResult = line;
+        new Notice(line);
       }
+      this.status.phase = "idle";
+      this.status.lastError = "";
+      this.status.lastSyncAt = Date.now();
+      this.settings.lastSyncAt = this.status.lastSyncAt;
+      await this.saveData(this.settings);
     } catch (e) {
-      new Notice(`OD Sync failed: ${String(e)}`);
+      this.status.phase = "error";
+      this.status.lastError = String(e);
+      new Notice(t("syncFailed", { error: String(e) }));
       console.error(e);
     } finally {
       this.syncing = false;
+      await this.refreshConflictCount().catch(() => this.refreshStatusBar());
     }
+  }
+
+  /** Apply a conflict resolution choice, then sync so it propagates. */
+  async resolveConflict(pair: ConflictPair, choice: ResolutionChoice): Promise<void> {
+    const store = new VaultLocalStore(this.app, this.manifest.id);
+    for (const step of planResolution(pair, choice)) {
+      if (step.op === "write-original-from-copy") {
+        await store.write(pair.original, await store.read(pair.copy));
+      } else {
+        await store.remove(step.path);
+      }
+    }
+    if (choice !== "keep-both") {
+      new Notice(this.t("conflictResolved", { path: pair.original }));
+      await this.refreshConflictCount();
+      void this.runSync("full", true);
+    }
+  }
+
+}
+
+class FirstSyncModal extends Modal {
+  private resolveAsk: ((ok: boolean) => void) | null = null;
+  private answered = false;
+
+  constructor(
+    app: App,
+    private plugin: GDriveSyncPlugin,
+    private provider: string,
+    private preview: {
+      localCount: number;
+      remoteCount: number;
+      uploads: number;
+      downloads: number;
+      conflicts: number;
+      deletions: number;
+    },
+  ) {
+    super(app);
+  }
+
+  ask(): Promise<boolean> {
+    return new Promise((resolve) => {
+      this.resolveAsk = resolve;
+      this.open();
+    });
+  }
+
+  onOpen(): void {
+    const t = this.plugin.t;
+    const { contentEl } = this;
+    contentEl.empty();
+    contentEl.createEl("h2", { text: t("firstSyncTitle") });
+    contentEl.createEl("p", { text: t("firstSyncBody", { provider: this.provider }) });
+    contentEl.createEl("p", {
+      text: t("firstSyncCounts", {
+        remote: this.preview.remoteCount,
+        local: this.preview.localCount,
+      }),
+    });
+    contentEl.createEl("p", {
+      text: t("firstSyncPlan", {
+        upload: this.preview.uploads,
+        download: this.preview.downloads,
+        conflict: this.preview.conflicts,
+        del: this.preview.deletions,
+      }),
+    });
+    const row = contentEl.createDiv();
+    row.style.display = "flex";
+    row.style.gap = "8px";
+    row.style.justifyContent = "flex-end";
+    const cancel = row.createEl("button", { text: t("firstSyncCancel") });
+    cancel.onclick = () => this.answer(false);
+    const confirm = row.createEl("button", {
+      text: t("firstSyncConfirm"),
+      cls: "mod-cta",
+    });
+    confirm.onclick = () => this.answer(true);
+  }
+
+  private answer(ok: boolean): void {
+    this.answered = true;
+    this.resolveAsk?.(ok);
+    this.close();
+  }
+
+  onClose(): void {
+    if (!this.answered) this.resolveAsk?.(false);
+    this.contentEl.empty();
+  }
+}
+
+class StatusModal extends Modal {
+  constructor(
+    app: App,
+    private plugin: GDriveSyncPlugin,
+  ) {
+    super(app);
+  }
+
+  async onOpen(): Promise<void> {
+    const t = this.plugin.t;
+    const { contentEl } = this;
+    contentEl.empty();
+    contentEl.createEl("h2", { text: t("statusDetailTitle") });
+    const st = this.plugin.status;
+    contentEl.createEl("p", {
+      text:
+        st.lastSyncAt > 0
+          ? t("lastSync", { time: formatClock(st.lastSyncAt) })
+          : t("neverSynced"),
+    });
+    if (st.lastResult)
+      contentEl.createEl("p", { text: t("lastResult", { result: st.lastResult }) });
+    if (st.lastError)
+      contentEl.createEl("p", { text: t("lastError", { error: st.lastError }) });
+
+    const files = await new VaultLocalStore(this.app, this.plugin.manifest.id).list();
+    const pairs = findConflictPairs(files);
+    if (pairs.length === 0) {
+      contentEl.createEl("p", { text: t("noConflicts") });
+    } else {
+      contentEl.createEl("p", { text: t("conflictsFound", { count: pairs.length }) });
+      for (const pair of pairs) {
+        const row = contentEl.createDiv();
+        row.style.display = "flex";
+        row.style.justifyContent = "space-between";
+        row.style.alignItems = "center";
+        row.style.gap = "8px";
+        row.createSpan({ text: pair.original });
+        const btn = row.createEl("button", { text: t("resolve") });
+        btn.onclick = () => {
+          this.close();
+          new ConflictModal(this.app, this.plugin, pair).open();
+        };
+      }
+    }
+    const row = contentEl.createDiv();
+    row.style.display = "flex";
+    row.style.gap = "8px";
+    row.style.justifyContent = "flex-end";
+    const syncBtn = row.createEl("button", { text: t("syncNow"), cls: "mod-cta" });
+    syncBtn.onclick = () => {
+      this.close();
+      void this.plugin.runSync("full", true);
+    };
+    const closeBtn = row.createEl("button", { text: t("close") });
+    closeBtn.onclick = () => this.close();
+  }
+
+  onClose(): void {
+    this.contentEl.empty();
+  }
+}
+
+class ConflictModal extends Modal {
+  constructor(
+    app: App,
+    private plugin: GDriveSyncPlugin,
+    private pair: ConflictPair,
+  ) {
+    super(app);
+  }
+
+  async onOpen(): Promise<void> {
+    const t = this.plugin.t;
+    const { contentEl } = this;
+    contentEl.empty();
+    this.modalEl.style.width = "min(960px, 92vw)";
+    contentEl.createEl("h2", { text: `${t("conflictTitle")}: ${this.pair.original}` });
+    contentEl.createEl("p", { text: t("conflictBody") });
+
+    const store = new VaultLocalStore(this.app, this.plugin.manifest.id);
+    const pane = async (title: string, path: string): Promise<HTMLElement> => {
+      const box = contentEl.createDiv();
+      box.style.flex = "1 1 0";
+      box.style.minWidth = "0";
+      box.createEl("h3", { text: title });
+      const pre = box.createEl("pre");
+      pre.style.whiteSpace = "pre-wrap";
+      pre.style.wordBreak = "break-word";
+      pre.style.maxHeight = "50vh";
+      pre.style.overflow = "auto";
+      pre.style.padding = "8px";
+      pre.style.border = "1px solid var(--background-modifier-border)";
+      try {
+        const data = await store.read(path);
+        pre.setText(
+          isTextPath(path)
+            ? new TextDecoder().decode(data)
+            : t("binaryNote", { size: data.byteLength }),
+        );
+      } catch (e) {
+        pre.setText(String(e));
+      }
+      return box;
+    };
+    const split = contentEl.createDiv();
+    split.style.display = "flex";
+    split.style.gap = "12px";
+    split.appendChild(await pane(t("conflictMine"), this.pair.original));
+    split.appendChild(await pane(t("conflictCopy"), this.pair.copy));
+
+    const row = contentEl.createDiv();
+    row.style.display = "flex";
+    row.style.gap = "8px";
+    row.style.justifyContent = "flex-end";
+    row.style.flexWrap = "wrap";
+    const mk = (label: string, choice: ResolutionChoice, cta = false) => {
+      const b = row.createEl("button", { text: label, cls: cta ? "mod-cta" : "" });
+      b.onclick = async () => {
+        this.close();
+        await this.plugin.resolveConflict(this.pair, choice);
+      };
+    };
+    mk(t("keepBoth"), "keep-both");
+    mk(t("keepCopy"), "keep-copy");
+    mk(t("keepMine"), "keep-mine", true);
+  }
+
+  onClose(): void {
+    this.contentEl.empty();
   }
 }
 
@@ -264,10 +598,28 @@ class SettingTab extends PluginSettingTab {
     const { containerEl } = this;
     containerEl.empty();
     const s = this.plugin.settings;
+    const t = this.plugin.t;
 
     new Setting(containerEl)
-      .setName("Poll interval (minutes)")
-      .setDesc("How often to pull from Google Drive while Obsidian is open.")
+      .setName(t("settingsLanguage"))
+      .setDesc(t("settingsLanguageDesc"))
+      .addDropdown((d) =>
+        d
+          .addOption("auto", t("languageAuto"))
+          .addOption("en", "English")
+          .addOption("zh-TW", "繁體中文")
+          .setValue(s.language)
+          .onChange(async (v) => {
+            s.language = v as LanguageSetting;
+            await this.plugin.saveData(s);
+            this.plugin.refreshStatusBar();
+            this.display();
+          }),
+      );
+
+    new Setting(containerEl)
+      .setName(t("pollInterval"))
+      .setDesc(t("pollIntervalDesc"))
       .addSlider((slider) =>
         slider
           .setLimits(1, 30, 1)
@@ -281,8 +633,8 @@ class SettingTab extends PluginSettingTab {
       );
 
     new Setting(containerEl)
-      .setName("Device name")
-      .setDesc("Used in conflict copy file names.")
+      .setName(t("deviceName"))
+      .setDesc(t("deviceNameDesc"))
       .addText((t) =>
         t.setValue(s.deviceName).onChange(async (v) => {
           s.deviceName = v || "device";
@@ -291,7 +643,7 @@ class SettingTab extends PluginSettingTab {
       );
 
     new Setting(containerEl)
-      .setName("Pull on open")
+      .setName(t("pullOnOpen"))
       .addToggle((t) =>
         t.setValue(s.pullOnOpen).onChange(async (v) => {
           s.pullOnOpen = v;
@@ -299,7 +651,7 @@ class SettingTab extends PluginSettingTab {
         }),
       );
     new Setting(containerEl)
-      .setName("Push on close (best effort)")
+      .setName(t("pushOnClose"))
       .addToggle((t) =>
         t.setValue(s.pushOnClose).onChange(async (v) => {
           s.pushOnClose = v;
@@ -307,8 +659,8 @@ class SettingTab extends PluginSettingTab {
         }),
       );
     new Setting(containerEl)
-      .setName("Auto-push after editing")
-      .setDesc("Push a few seconds after you stop typing.")
+      .setName(t("autoPush"))
+      .setDesc(t("autoPushDesc"))
       .addToggle((t) =>
         t.setValue(s.autoPushOnEdit).onChange(async (v) => {
           s.autoPushOnEdit = v;
@@ -316,7 +668,7 @@ class SettingTab extends PluginSettingTab {
         }),
       );
     new Setting(containerEl)
-      .setName("Auto-push delay (seconds)")
+      .setName(t("autoPushDelay"))
       .addSlider((slider) =>
         slider
           .setLimits(10, 300, 5)
@@ -328,8 +680,8 @@ class SettingTab extends PluginSettingTab {
           }),
       );
     new Setting(containerEl)
-      .setName("Sync .obsidian folder")
-      .setDesc("Off by default to avoid plugin/settings fights between devices.")
+      .setName(t("syncObsidianDir"))
+      .setDesc(t("syncObsidianDirDesc"))
       .addToggle((t) =>
         t.setValue(s.includeObsidianDir).onChange(async (v) => {
           s.includeObsidianDir = v;
@@ -340,9 +692,9 @@ class SettingTab extends PluginSettingTab {
     // Single or dual target: each target picks its provider and can be
     // enabled independently (e.g. Google Drive + OneDrive double backup).
     s.targets.forEach((target, idx) => {
-      containerEl.createEl("h3", { text: `Sync target ${idx + 1}` });
+      containerEl.createEl("h3", { text: t("syncTarget", { n: idx + 1 }) });
       new Setting(containerEl)
-        .setName("Enabled")
+        .setName(t("enabled"))
         .addToggle((t) =>
           t.setValue(target.enabled).onChange(async (v) => {
             target.enabled = v;
@@ -350,7 +702,7 @@ class SettingTab extends PluginSettingTab {
           }),
         );
       new Setting(containerEl)
-        .setName("Provider")
+        .setName(t("provider"))
         .addDropdown((d) =>
           d
             .addOption("google-drive", "Google Drive")
@@ -370,29 +722,25 @@ class SettingTab extends PluginSettingTab {
       const resolved = isGoogle ? resolveGoogleCredentials(target) : null;
       const statusEl = containerEl.createEl("div", {
         text: target.refreshToken
-          ? "Signed in. Press Sign in again to re-authorize."
+          ? t("signedIn")
           : isGoogle && resolved?.source === "none"
-            ? "Not signed in yet. Shared sign-in is not configured in this build — use Advanced below to bring your own OAuth client."
-            : "Not signed in yet.",
+            ? t("notSignedInSharedMissing")
+            : t("notSignedIn"),
       });
       new Setting(containerEl)
-        .setName(isGoogle ? "Sign in with Google" : "Sign in with Microsoft")
+        .setName(isGoogle ? t("signInGoogle") : t("signInMicrosoft"))
         .setDesc(
           isGoogle && resolved?.source === "shared"
-            ? "One click: shows a short code, enter it in your browser and approve. No Google Cloud project needed. Your sign-in token is stored only in this vault's data.json and never sent to the developer."
-            : "Shows a short code; enter it in your browser. The plugin stores the sign-in automatically.",
+            ? t("signInGoogleSharedDesc")
+            : t("signInDesc"),
         )
         .addButton((b) =>
-          b.setButtonText("Sign in").setCta().onClick(async () => {
+          b.setButtonText(t("signInButton")).setCta().onClick(async () => {
             const creds = isGoogle
               ? resolveGoogleCredentials(target)
               : { clientId: target.clientId, clientSecret: target.clientSecret, source: "own" as const };
             if (!creds.clientId || (isGoogle && !creds.clientSecret)) {
-              new Notice(
-                isGoogle
-                  ? "No OAuth client available. Open Advanced below and paste your own Client ID and secret, then sign in."
-                  : "Paste your Application (client) ID in Advanced below first.",
-              );
+              new Notice(isGoogle ? t("noClientGoogle") : t("noClientMicrosoft"));
               return;
             }
             b.setDisabled(true);
@@ -401,9 +749,9 @@ class SettingTab extends PluginSettingTab {
                 ? await requestGoogleDeviceCode(creds.clientId)
                 : await requestMicrosoftDeviceCode(creds.clientId, target.tenant);
               statusEl.empty();
-              statusEl.appendText(`Enter this code at ${code.verificationUrl} : `);
+              statusEl.appendText(t("enterCodeAt", { url: code.verificationUrl }));
               statusEl.createEl("strong", { text: code.userCode });
-              const copyBtn = statusEl.createEl("button", { text: "Copy code & open page" });
+              const copyBtn = statusEl.createEl("button", { text: t("copyCodeOpen") });
               copyBtn.onclick = async () => {
                 await navigator.clipboard.writeText(code.userCode).catch(() => {});
                 window.open(code.verificationUrl, "_blank");
@@ -415,12 +763,12 @@ class SettingTab extends PluginSettingTab {
                 code,
               );
               await this.plugin.saveData(s);
-              statusEl.setText("Signed in. You can run Sync now.");
-              new Notice("OD Sync: signed in.");
+              statusEl.setText(t("signedInCanSync"));
+              new Notice(t("signedInNotice"));
               this.display();
             } catch (e) {
-              statusEl.setText(`Sign-in failed: ${String(e)}`);
-              new Notice(`OD Sync sign-in failed: ${String(e)}`);
+              statusEl.setText(t("signInFailedStatus", { error: String(e) }));
+              new Notice(t("signInFailed", { error: String(e) }));
             } finally {
               b.setDisabled(false);
             }
@@ -430,17 +778,13 @@ class SettingTab extends PluginSettingTab {
       // Advanced (BYOK): own OAuth client, wizard steps, manual fields.
       const advanced = containerEl.createEl("details");
       advanced.createEl("summary", {
-        text: isGoogle
-          ? "Advanced: use my own Google OAuth client (BYOK)"
-          : "Advanced: Microsoft app registration (BYOK)",
+        text: isGoogle ? t("advancedGoogle") : t("advancedMicrosoft"),
       });
       if (isGoogle) {
         new Setting(advanced)
-          .setName("Use my own OAuth client")
+          .setName(t("useOwnClient"))
           .setDesc(
-            hasSharedGoogleClient()
-              ? "Off (default): sign in with the developer's shared OD Sync app — nothing to set up. On: use your own Google Cloud OAuth client below. Switching requires pressing Sign in again."
-              : "This build has no shared client embedded, so your own OAuth client below is required. Switching requires pressing Sign in again.",
+            hasSharedGoogleClient() ? t("useOwnClientDesc") : t("useOwnClientDescNoShared"),
           )
           .addToggle((t) =>
             t.setValue(resolved?.source === "own").onChange(async (v) => {
@@ -455,20 +799,21 @@ class SettingTab extends PluginSettingTab {
         const li = steps.createEl("div", { text });
         if (href) {
           li.appendText(" ");
-          li.createEl("a", { text: linkText ?? "Open", href });
+          li.createEl("a", { text: linkText ?? t("open"), href });
         }
       };
+      const zh = this.plugin.lang === "zh-TW";
       if (isGoogle) {
-        step("Step 1: Create a Google Cloud project (once).", "https://console.cloud.google.com/projectcreate", "Create project");
-        step("Step 2: Enable the Google Drive API.", "https://console.cloud.google.com/apis/library/drive.googleapis.com", "Enable Drive API");
-        step("Step 3: OAuth consent screen: External, add scope drive.file, then Publish app (Production) so sign-in does not expire in 7 days.", "https://console.cloud.google.com/auth/overview", "Consent screen");
-        step("Step 4: Create an OAuth client of type \"TVs and Limited Input devices\", paste its Client ID and secret below.", "https://console.cloud.google.com/auth/clients", "Create client");
-        step("Step 5: Press Sign in with Google above, enter the code shown, done.");
+        step(zh ? "步驟 1：建立 Google Cloud 專案（一次即可）。" : "Step 1: Create a Google Cloud project (once).", "https://console.cloud.google.com/projectcreate", zh ? "建立專案" : "Create project");
+        step(zh ? "步驟 2：啟用 Google Drive API。" : "Step 2: Enable the Google Drive API.", "https://console.cloud.google.com/apis/library/drive.googleapis.com", zh ? "啟用 Drive API" : "Enable Drive API");
+        step(zh ? "步驟 3：OAuth 同意畫面選 External、加入 drive.file scope，並 Publish app（Production），登入才不會 7 天過期。" : "Step 3: OAuth consent screen: External, add scope drive.file, then Publish app (Production) so sign-in does not expire in 7 days.", "https://console.cloud.google.com/auth/overview", zh ? "同意畫面" : "Consent screen");
+        step(zh ? "步驟 4：建立類型為「TVs and Limited Input devices」的 OAuth client，把 Client ID 與 secret 貼到下方。" : "Step 4: Create an OAuth client of type \"TVs and Limited Input devices\", paste its Client ID and secret below.", "https://console.cloud.google.com/auth/clients", zh ? "建立 client" : "Create client");
+        step(zh ? "步驟 5：按上方 Sign in with Google，輸入顯示的代碼，完成。" : "Step 5: Press Sign in with Google above, enter the code shown, done.");
       } else {
-        step("Step 1: Register an Azure app (personal + work accounts).", "https://portal.azure.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade", "App registrations");
-        step("Step 2: API permissions: add Microsoft Graph Files.ReadWrite.AppFolder + offline_access. Authentication: enable \"Allow public client flows\".");
-        step("Step 3: Paste the Application (client) ID below (no secret needed).");
-        step("Step 4: Press Sign in with Microsoft above, enter the code shown, done.");
+        step(zh ? "步驟 1：註冊 Azure 應用程式（個人＋組織帳戶）。" : "Step 1: Register an Azure app (personal + work accounts).", "https://portal.azure.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade", zh ? "應用程式註冊" : "App registrations");
+        step(zh ? "步驟 2：API 權限加入 Microsoft Graph Files.ReadWrite.AppFolder + offline_access；Authentication 開啟 Allow public client flows。" : "Step 2: API permissions: add Microsoft Graph Files.ReadWrite.AppFolder + offline_access. Authentication: enable \"Allow public client flows\".");
+        step(zh ? "步驟 3：把 Application (client) ID 貼到下方（不用 secret）。" : "Step 3: Paste the Application (client) ID below (no secret needed).");
+        step(zh ? "步驟 4：按上方 Sign in with Microsoft，輸入顯示的代碼，完成。" : "Step 4: Press Sign in with Microsoft above, enter the code shown, done.");
       }
       const textField = (
         name: string,
@@ -487,14 +832,14 @@ class SettingTab extends PluginSettingTab {
             if (password) t.inputEl.type = "password";
           });
       };
-      textField("Client ID", "From your own Google Cloud / Azure app.", "clientId");
-      textField("Client secret", "Stored only in this vault's data.json.", "clientSecret", true);
-      textField("Refresh token", "Advanced fallback. Normally filled automatically by Sign in above.", "refreshToken", true);
+      textField("Client ID", zh ? "來自你自己的 Google Cloud / Azure 應用程式。" : "From your own Google Cloud / Azure app.", "clientId");
+      textField("Client secret", zh ? "只存在本機 vault 的 data.json。" : "Stored only in this vault's data.json.", "clientSecret", true);
+      textField("Refresh token", zh ? "進階備援。一般由上方 Sign in 自動填入。" : "Advanced fallback. Normally filled automatically by Sign in above.", "refreshToken", true);
       if (isGoogle) {
-        textField("Drive folder name", "Created on first sync if folder ID is empty.", "folderName");
-        textField("Drive folder ID", "Leave empty to auto-create; filled in after first sync.", "folderId");
+        textField(zh ? "Drive 資料夾名稱" : "Drive folder name", zh ? "folder ID 為空時首次同步自動建立。" : "Created on first sync if folder ID is empty.", "folderName");
+        textField("Drive folder ID", zh ? "留空自動建立；首次同步後自動填入。" : "Leave empty to auto-create; filled in after first sync.", "folderId");
       } else {
-        textField("Tenant", "common (personal+work) or consumers (personal). Files go to the app folder.", "tenant");
+        textField("Tenant", zh ? "common（個人＋工作）或 consumers（純個人）。檔案存在 app folder。" : "common (personal+work) or consumers (personal). Files go to the app folder.", "tenant");
       }
     });
   }

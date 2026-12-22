@@ -62,6 +62,16 @@ export interface Journal {
   nextManifest: Manifest;
 }
 
+export interface SyncPreview {
+  isFirstSync: boolean;
+  localCount: number;
+  remoteCount: number;
+  uploads: number;
+  downloads: number;
+  conflicts: number;
+  deletions: number;
+}
+
 export interface SyncOptions {
   targetId: string;
   deviceName: string;
@@ -424,6 +434,33 @@ export class SyncEngine {
       if (back.token !== token) return null;
     } catch { return null; }
     return { id, token };
+  }
+
+  /**
+   * Read-only preview for the first-sync confirmation screen: counts on
+   * both sides and what a sync would do, without changing any file
+   * (no lock, no journal, no manifest writes). isFirstSync is true when
+   * this device has no base manifest yet.
+   */
+  async preview(): Promise<SyncPreview> {
+    const base = await this.loadLocalManifest();
+    const remote =
+      (await this.remote.getManifest()) ?? emptyManifest(this.opts.targetId);
+    const scan = await this.scanLocal();
+    const { actions } = this.plan(base, scan.meta, remote);
+    const live = (m: Manifest) =>
+      Object.values(m.files).filter((f) => !f.deleted).length;
+    const count = (kinds: ActionKind[]) =>
+      actions.filter((a) => kinds.includes(a.kind)).length;
+    return {
+      isFirstSync: Object.keys(base.files).length === 0,
+      localCount: Object.keys(scan.meta).length,
+      remoteCount: live(remote),
+      uploads: count(["upload"]),
+      downloads: count(["download"]),
+      conflicts: count(["conflict", "merge"]),
+      deletions: count(["deleteLocal", "deleteRemote"]),
+    };
   }
 
   /** Run one sync. Resumes an unfinished journal first (crash recovery). */
