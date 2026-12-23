@@ -598,7 +598,7 @@ class SettingTab extends PluginSettingTab {
     if (requireApiVersion("1.13.0")) {
       this.update();
     } else {
-      this.rerender();
+      this.display();
     }
   }
 
@@ -652,9 +652,18 @@ class SettingTab extends PluginSettingTab {
       },
       {
         name: t("syncTargets"),
-        render: (setting, group) => {
+        render: (setting) => {
+          // The group's list element needs Obsidian 1.11+; keep
+          // minAppVersion 1.8.7 by hosting the imperative section as a
+          // sibling of the (hidden) render row instead.
           setting.settingEl.addClass("cnr-od-sync-hidden-row");
-          const host = group.listEl.createDiv();
+          const host = setting.settingEl.createDiv();
+          const parent = setting.settingEl.parentElement;
+          if (parent) {
+            parent.insertAfter(host, setting.settingEl);
+          } else {
+            setting.settingEl.removeClass("cnr-od-sync-hidden-row");
+          }
           this.renderTargets(host);
           return () => host.remove();
         },
