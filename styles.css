@@ -32,6 +32,9 @@
   padding: 8px;
   border: 1px solid var(--background-modifier-border);
 }
-.cnr-od-sync-hidden-row {
-  display: none;
+.cnr-od-sync-targets-row {
+  display: block;
+}
+.cnr-od-sync-targets-host {
+  width: 100%;
 }

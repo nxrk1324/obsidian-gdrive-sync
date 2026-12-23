@@ -589,8 +589,8 @@ class SettingTab extends PluginSettingTab {
   display(): void {
     const { containerEl } = this;
     containerEl.empty();
-    this.renderGeneral(containerEl);
     this.renderTargets(containerEl);
+    this.renderGeneral(containerEl);
   }
 
   /** Re-render after a structural change (language/provider/sign-in). */
@@ -611,6 +611,23 @@ class SettingTab extends PluginSettingTab {
   getSettingDefinitions(): SettingDefinitionItem[] {
     const t = this.plugin.t;
     return [
+      {
+        name: t("syncTargets"),
+        render: (setting) => {
+          // Render inside the row itself: moving a host out as a sibling
+          // put it outside the declarative settings scroll area on
+          // Obsidian 1.16 (sign-in section unreachable, no scrollbar).
+          setting.settingEl.addClass("cnr-od-sync-targets-row");
+          const host = setting.settingEl.createDiv({
+            cls: "cnr-od-sync-targets-host",
+          });
+          this.renderTargets(host);
+          return () => {
+            host.remove();
+            setting.settingEl.removeClass("cnr-od-sync-targets-row");
+          };
+        },
+      },
       {
         name: t("settingsLanguage"),
         desc: t("settingsLanguageDesc"),
@@ -649,24 +666,6 @@ class SettingTab extends PluginSettingTab {
         name: t("syncObsidianDir"),
         desc: t("syncObsidianDirDesc"),
         control: { type: "toggle", key: "includeObsidianDir" },
-      },
-      {
-        name: t("syncTargets"),
-        render: (setting) => {
-          // The group's list element needs Obsidian 1.11+; keep
-          // minAppVersion 1.8.7 by hosting the imperative section as a
-          // sibling of the (hidden) render row instead.
-          setting.settingEl.addClass("cnr-od-sync-hidden-row");
-          const host = setting.settingEl.createDiv();
-          const parent = setting.settingEl.parentElement;
-          if (parent) {
-            parent.insertAfter(host, setting.settingEl);
-          } else {
-            setting.settingEl.removeClass("cnr-od-sync-hidden-row");
-          }
-          this.renderTargets(host);
-          return () => host.remove();
-        },
       },
     ];
   }
