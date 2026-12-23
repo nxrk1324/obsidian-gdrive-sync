@@ -37,7 +37,7 @@ import {
   pollForRefreshToken,
   fetchGoogleAccountEmail,
 } from "./deviceflow";
-import { resolveGoogleCredentials, hasSharedGoogleClient } from "./shared-client";
+import { resolveGoogleCredentials } from "./shared-client";
 
 /** Production HTTP via Obsidian requestUrl: no CORS, mobile-safe. */
 const obsidianHttp: HttpFn = async (req) => {
@@ -592,6 +592,7 @@ class SettingTab extends PluginSettingTab {
   display(): void {
     const { containerEl } = this;
     containerEl.empty();
+    this.renderLanguage(containerEl);
     this.renderTargets(containerEl);
     this.renderGeneral(containerEl);
   }
@@ -615,6 +616,19 @@ class SettingTab extends PluginSettingTab {
     const t = this.plugin.t;
     return [
       {
+        name: t("settingsLanguage"),
+        desc: t("settingsLanguageDesc"),
+        control: {
+          type: "dropdown",
+          key: "language",
+          options: {
+            auto: t("languageAuto"),
+            en: "English",
+            "zh-TW": "繁體中文",
+          },
+        },
+      },
+      {
         name: t("syncTargets"),
         render: (setting) => {
           // Render inside the row itself: moving a host out as a sibling
@@ -629,19 +643,6 @@ class SettingTab extends PluginSettingTab {
             host.remove();
             setting.settingEl.removeClass("cnr-od-sync-targets-row");
           };
-        },
-      },
-      {
-        name: t("settingsLanguage"),
-        desc: t("settingsLanguageDesc"),
-        control: {
-          type: "dropdown",
-          key: "language",
-          options: {
-            auto: t("languageAuto"),
-            en: "English",
-            "zh-TW": "繁體中文",
-          },
         },
       },
       {
@@ -715,7 +716,7 @@ class SettingTab extends PluginSettingTab {
     }
   }
 
-  private renderGeneral(containerEl: HTMLElement): void {
+  private renderLanguage(containerEl: HTMLElement): void {
     const s = this.plugin.settings;
     const t = this.plugin.t;
 
@@ -735,6 +736,12 @@ class SettingTab extends PluginSettingTab {
             this.rerender();
           }),
       );
+
+  }
+
+  private renderGeneral(containerEl: HTMLElement): void {
+    const s = this.plugin.settings;
+    const t = this.plugin.t;
 
     new Setting(containerEl)
       .setName(t("pollInterval"))
@@ -936,71 +943,27 @@ class SettingTab extends PluginSettingTab {
         );
       }
 
-      // Advanced (BYOK): own OAuth client, wizard steps, manual fields.
-      const advanced = card.createEl("details", { cls: "cnr-od-sync-advanced" });
-      advanced.createEl("summary", {
-        text: isGoogle ? t("advancedGoogle") : t("advancedMicrosoft"),
-      });
+      // Drive folder (plain setting, not BYOK).
       if (isGoogle) {
-        new Setting(advanced)
-          .setName(t("useOwnClient"))
-          .setDesc(
-            hasSharedGoogleClient() ? t("useOwnClientDesc") : t("useOwnClientDescNoShared"),
-          )
-          .addToggle((t) =>
-            t.setValue(resolved?.source === "own").onChange(async (v) => {
-              target.useOwnClient = v;
+        const zh = this.plugin.lang === "zh-TW";
+        new Setting(card)
+          .setName(zh ? "Drive 資料夾名稱" : "Drive folder name")
+          .setDesc(zh ? "folder ID 為空時首次同步自動建立。" : "Created on first sync if folder ID is empty.")
+          .addText((tx) =>
+            tx.setValue(target.folderName).onChange(async (v) => {
+              target.folderName = v.trim();
               await this.plugin.saveData(s);
-              this.rerender();
             }),
           );
-      }
-      const steps = advanced.createDiv({ cls: "cnr-od-sync-steps" });
-      const step = (text: string, href?: string, linkText?: string) => {
-        const li = steps.createDiv({ cls: "cnr-od-sync-step", text });
-        if (href) {
-          li.appendText(" ");
-          li.createEl("a", { text: linkText ?? t("open"), href });
-        }
-      };
-      const zh = this.plugin.lang === "zh-TW";
-      if (isGoogle) {
-        step(zh ? "步驟 1：建立 Google Cloud 專案（一次即可）。" : "Step 1: Create a Google Cloud project (once).", "https://console.cloud.google.com/projectcreate", zh ? "建立專案" : "Create project");
-        step(zh ? "步驟 2：啟用 Google Drive API。" : "Step 2: Enable the Google Drive API.", "https://console.cloud.google.com/apis/library/drive.googleapis.com", zh ? "啟用 Drive API" : "Enable Drive API");
-        step(zh ? "步驟 3：OAuth 同意畫面選 External、加入 drive.file scope，並 Publish app（Production），登入才不會 7 天過期。" : "Step 3: OAuth consent screen: External, add scope drive.file, then Publish app (Production) so sign-in does not expire in 7 days.", "https://console.cloud.google.com/auth/overview", zh ? "同意畫面" : "Consent screen");
-        step(zh ? "步驟 4：建立類型為「TVs and Limited Input devices」的 OAuth client，把 Client ID 與 secret 貼到下方。" : "Step 4: Create an OAuth client of type \"TVs and Limited Input devices\", paste its Client ID and secret below.", "https://console.cloud.google.com/auth/clients", zh ? "建立 client" : "Create client");
-        step(zh ? "步驟 5：按上方 Sign in with Google，輸入顯示的代碼，完成。" : "Step 5: Press Sign in with Google above, enter the code shown, done.");
-      } else {
-        step(zh ? "步驟 1：註冊 Azure 應用程式（個人＋組織帳戶）。" : "Step 1: Register an Azure app (personal + work accounts).", "https://portal.azure.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade", zh ? "應用程式註冊" : "App registrations");
-        step(zh ? "步驟 2：API 權限加入 Microsoft Graph Files.ReadWrite.AppFolder + offline_access；Authentication 開啟 Allow public client flows。" : "Step 2: API permissions: add Microsoft Graph Files.ReadWrite.AppFolder + offline_access. Authentication: enable \"Allow public client flows\".");
-        step(zh ? "步驟 3：把 Application (client) ID 貼到下方（不用 secret）。" : "Step 3: Paste the Application (client) ID below (no secret needed).");
-        step(zh ? "步驟 4：按上方 Sign in with Microsoft，輸入顯示的代碼，完成。" : "Step 4: Press Sign in with Microsoft above, enter the code shown, done.");
-      }
-      const textField = (
-        name: string,
-        desc: string,
-        key: "clientId" | "clientSecret" | "refreshToken" | "folderName" | "folderId" | "tenant",
-        password = false,
-      ) => {
-        new Setting(advanced)
-          .setName(name)
-          .setDesc(desc)
-          .addText((t) => {
-            t.setValue(target[key]).onChange(async (v) => {
-              target[key] = v.trim();
+        new Setting(card)
+          .setName("Drive folder ID")
+          .setDesc(zh ? "留空自動建立；首次同步後自動填入。" : "Leave empty to auto-create; filled in after first sync.")
+          .addText((tx) =>
+            tx.setValue(target.folderId).onChange(async (v) => {
+              target.folderId = v.trim();
               await this.plugin.saveData(s);
-            });
-            if (password) t.inputEl.type = "password";
-          });
-      };
-      textField("Client ID", zh ? "來自你自己的 Google Cloud / Azure 應用程式。" : "From your own Google Cloud / Azure app.", "clientId");
-      textField("Client secret", zh ? "只存在本機 vault 的 data.json。" : "Stored only in this vault's data.json.", "clientSecret", true);
-      textField("Refresh token", zh ? "進階備援。一般由上方 Sign in 自動填入。" : "Advanced fallback. Normally filled automatically by Sign in above.", "refreshToken", true);
-      if (isGoogle) {
-        textField(zh ? "Drive 資料夾名稱" : "Drive folder name", zh ? "folder ID 為空時首次同步自動建立。" : "Created on first sync if folder ID is empty.", "folderName");
-        textField("Drive folder ID", zh ? "留空自動建立；首次同步後自動填入。" : "Leave empty to auto-create; filled in after first sync.", "folderId");
-      } else {
-        textField("Tenant", zh ? "common（個人＋工作）或 consumers（純個人）。檔案存在 app folder。" : "common (personal+work) or consumers (personal). Files go to the app folder.", "tenant");
+            }),
+          );
       }
     });
   }

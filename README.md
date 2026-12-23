@@ -86,43 +86,9 @@ No Google Cloud project, nothing to paste. Authorization uses the shared
 OAuth app ("OD Sync") registered by the developer, C&R Studio; you grant it
 the `drive.file` scope (only files the plugin itself creates — see
 Disclosures). Your sign-in token is stored only in your vault's local
-`data.json` and never passes through a developer server (there is none).
-
-### OneDrive
-
-OneDrive currently uses your own Azure app (step-by-step wizard in the
-plugin's Advanced section):
-
-1. Register an app in Azure App registrations (personal + work accounts).
-2. Add Microsoft Graph permissions `Files.ReadWrite.AppFolder` and
-   `offline_access`; under Authentication enable **Allow public client
-   flows**. Files live in the app folder and cannot touch the rest of your
-   OneDrive.
-3. Paste the Application (client) ID into the plugin settings (no secret).
-4. Press **Sign in with Microsoft** and enter the code shown.
-   Tenant: `common` (personal + work) or `consumers` (personal only).
-
-### Advanced: bring your own Google OAuth client (BYOK)
-
-Prefer not to use the shared app? Expand **Advanced: use my own Google
-OAuth client (BYOK)**, turn on "Use my own OAuth client", and follow the
-5-step wizard:
-
-1. Create a Google Cloud project.
-2. Enable the **Google Drive API**.
-3. OAuth consent screen: External, add the `drive.file` scope, and
-   **Publish app (In production)** or sign-in expires in 7 days.
-   Do not upload a logo — that triggers brand review.
-4. Create an OAuth client of type **"TVs and Limited Input devices"** and
-   paste its Client ID and secret into the plugin settings.
-5. Press **Sign in with Google**, enter the code, approve.
-
-Upgrading from a BYOK build: your existing sign-in is kept and continues to
-use your own credentials. To switch to one-click, turn off "Use my own
-OAuth client" and press Sign in again.
-
-> Advanced fallback: a manual Refresh token field remains in settings.
-> Normal users never need it; Sign in fills it automatically.
+`data.json` and never passes through a developer server (there is none). The settings
+page shows the signed-in account email and a Sign out button, so you can
+always see which account this vault syncs to.
 
 ### Multiple vaults
 
@@ -151,7 +117,7 @@ separate. Accounts may be shared or different per vault.
 - No sync while Obsidian is closed; iOS does not sync in the background —
   it pulls when you open the app.
 - Google Drive defaults to one-click sign-in (shared app); OneDrive still
-  needs your own Azure app (see Setup).
+  sign-in setup is being simplified; Google Drive one-click sign-in is the supported path.
 
 ## Privacy
 
@@ -181,11 +147,6 @@ separate. Accounts may be shared or different per vault.
   settings file `data.json`, is never sent to the developer, and the plugin
   contacts no developer server. You can revoke access anytime in your
   Google account's third-party access page.
-- **Bring your own credentials (BYOK, advanced)**: you may instead use your
-  own Google Cloud / Azure app and provide its OAuth Client ID (Google also
-  needs the Client Secret). Sign-in still completes inside the plugin via
-  device code; credentials are stored only in local `data.json`. OneDrive
-  currently works this way only.
 - **Data flow**: notes and attachments move only between your devices and
   your own Google Drive / OneDrive. The developer receives, stores and
   analyses no user data. No tracking, no ads.
@@ -218,7 +179,7 @@ src/debounce.ts  Auto-push debounce
 src/main.ts      Obsidian shell: settings, commands, status bar, modals, polling, auto-push
 src/deviceflow.ts Device-code sign-in (Google/Microsoft); wizard UI in main.ts
 src/http.ts       HTTP abstraction; production uses Obsidian requestUrl
-src/shared-client.ts Shared one-click OAuth client (embedded) + BYOK selection
+src/shared-client.ts Shared one-click OAuth client (embedded)
 src/i18n.ts      English / 繁體中文 UI strings
 src/status.ts    Status-bar state and formatting
 src/conflicts.ts Conflict-copy pairing and resolution planning
