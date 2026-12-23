@@ -814,8 +814,12 @@ class SettingTab extends PluginSettingTab {
     // Single or dual target: each target picks its provider and can be
     // enabled independently (e.g. Google Drive + OneDrive double backup).
     s.targets.forEach((target, idx) => {
-      new Setting(containerEl).setName(t("syncTarget", { n: idx + 1 })).setHeading();
-      new Setting(containerEl)
+      const card = containerEl.createDiv({ cls: "cnr-od-sync-card" });
+      const header = new Setting(card)
+        .setName(t("syncTarget", { n: idx + 1 }))
+        .setHeading();
+      header.settingEl.addClass("cnr-od-sync-card-header");
+      new Setting(card)
         .setName(t("enabled"))
         .addToggle((t) =>
           t.setValue(target.enabled).onChange(async (v) => {
@@ -823,7 +827,7 @@ class SettingTab extends PluginSettingTab {
             await this.plugin.saveData(s);
           }),
         );
-      new Setting(containerEl)
+      new Setting(card)
         .setName(t("provider"))
         .addDropdown((d) =>
           d
@@ -842,7 +846,10 @@ class SettingTab extends PluginSettingTab {
       // Azure app) lives in the Advanced section below.
       const isGoogle = target.provider === "google-drive";
       const resolved = isGoogle ? resolveGoogleCredentials(target) : null;
-      const statusEl = containerEl.createDiv({
+      const statusEl = card.createDiv({
+        cls:
+          "cnr-od-sync-status " +
+          (target.refreshToken ? "cnr-od-sync-status-ok" : "cnr-od-sync-status-off"),
         text: target.refreshToken
           ? target.accountEmail
             ? t("signedInAs", { email: target.accountEmail })
@@ -851,7 +858,7 @@ class SettingTab extends PluginSettingTab {
             ? t("notSignedInSharedMissing")
             : t("notSignedIn"),
       });
-      new Setting(containerEl)
+      const signInSetting = new Setting(card)
         .setName(isGoogle ? t("signInGoogle") : t("signInMicrosoft"))
         .setDesc(
           isGoogle && resolved?.source === "shared"
@@ -876,8 +883,11 @@ class SettingTab extends PluginSettingTab {
                   });
               statusEl.empty();
               statusEl.appendText(t("enterCodeAt", { url: code.verificationUrl }));
-              statusEl.createEl("strong", { text: code.userCode });
-              const copyBtn = statusEl.createEl("button", { text: t("copyCodeOpen") });
+              statusEl.createEl("strong", { cls: "cnr-od-sync-code", text: code.userCode });
+              const copyBtn = statusEl.createEl("button", {
+                cls: "cnr-od-sync-copy-btn",
+                text: t("copyCodeOpen"),
+              });
               copyBtn.onclick = async () => {
                 await navigator.clipboard.writeText(code.userCode).catch(() => {});
                 new Notice(t("codeCopied"));
@@ -915,7 +925,7 @@ class SettingTab extends PluginSettingTab {
         );
 
       if (target.refreshToken) {
-        new Setting(containerEl).addButton((b) =>
+        signInSetting.addButton((b) =>
           b.setButtonText(t("signOut")).onClick(async () => {
             target.refreshToken = "";
             target.accountEmail = "";
@@ -927,7 +937,7 @@ class SettingTab extends PluginSettingTab {
       }
 
       // Advanced (BYOK): own OAuth client, wizard steps, manual fields.
-      const advanced = containerEl.createEl("details");
+      const advanced = card.createEl("details", { cls: "cnr-od-sync-advanced" });
       advanced.createEl("summary", {
         text: isGoogle ? t("advancedGoogle") : t("advancedMicrosoft"),
       });
@@ -945,9 +955,9 @@ class SettingTab extends PluginSettingTab {
             }),
           );
       }
-      const steps = advanced.createDiv();
+      const steps = advanced.createDiv({ cls: "cnr-od-sync-steps" });
       const step = (text: string, href?: string, linkText?: string) => {
-        const li = steps.createDiv({ text });
+        const li = steps.createDiv({ cls: "cnr-od-sync-step", text });
         if (href) {
           li.appendText(" ");
           li.createEl("a", { text: linkText ?? t("open"), href });
