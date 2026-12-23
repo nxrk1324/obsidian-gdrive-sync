@@ -428,10 +428,7 @@ class FirstSyncModal extends Modal {
         del: this.preview.deletions,
       }),
     });
-    const row = contentEl.createDiv();
-    row.style.display = "flex";
-    row.style.gap = "8px";
-    row.style.justifyContent = "flex-end";
+    const row = contentEl.createDiv({ cls: "cnr-od-sync-button-row" });
     const cancel = row.createEl("button", { text: t("firstSyncCancel") });
     cancel.onclick = () => this.answer(false);
     const confirm = row.createEl("button", {
@@ -485,11 +482,7 @@ class StatusModal extends Modal {
     } else {
       contentEl.createEl("p", { text: t("conflictsFound", { count: pairs.length }) });
       for (const pair of pairs) {
-        const row = contentEl.createDiv();
-        row.style.display = "flex";
-        row.style.justifyContent = "space-between";
-        row.style.alignItems = "center";
-        row.style.gap = "8px";
+        const row = contentEl.createDiv({ cls: "cnr-od-sync-conflict-row" });
         row.createSpan({ text: pair.original });
         const btn = row.createEl("button", { text: t("resolve") });
         btn.onclick = () => {
@@ -498,10 +491,7 @@ class StatusModal extends Modal {
         };
       }
     }
-    const row = contentEl.createDiv();
-    row.style.display = "flex";
-    row.style.gap = "8px";
-    row.style.justifyContent = "flex-end";
+    const row = contentEl.createDiv({ cls: "cnr-od-sync-button-row" });
     const syncBtn = row.createEl("button", { text: t("syncNow"), cls: "mod-cta" });
     syncBtn.onclick = () => {
       this.close();
@@ -529,23 +519,15 @@ class ConflictModal extends Modal {
     const t = this.plugin.t;
     const { contentEl } = this;
     contentEl.empty();
-    this.modalEl.style.width = "min(960px, 92vw)";
+    this.modalEl.addClass("cnr-od-sync-modal-wide");
     contentEl.createEl("h2", { text: `${t("conflictTitle")}: ${this.pair.original}` });
     contentEl.createEl("p", { text: t("conflictBody") });
 
     const store = new VaultLocalStore(this.app, this.plugin.manifest.id);
     const pane = async (title: string, path: string): Promise<HTMLElement> => {
-      const box = contentEl.createDiv();
-      box.style.flex = "1 1 0";
-      box.style.minWidth = "0";
+      const box = contentEl.createDiv({ cls: "cnr-od-sync-pane" });
       box.createEl("h3", { text: title });
-      const pre = box.createEl("pre");
-      pre.style.whiteSpace = "pre-wrap";
-      pre.style.wordBreak = "break-word";
-      pre.style.maxHeight = "50vh";
-      pre.style.overflow = "auto";
-      pre.style.padding = "8px";
-      pre.style.border = "1px solid var(--background-modifier-border)";
+      const pre = box.createEl("pre", { cls: "cnr-od-sync-conflict-pre" });
       try {
         const data = await store.read(path);
         pre.setText(
@@ -558,17 +540,11 @@ class ConflictModal extends Modal {
       }
       return box;
     };
-    const split = contentEl.createDiv();
-    split.style.display = "flex";
-    split.style.gap = "12px";
+    const split = contentEl.createDiv({ cls: "cnr-od-sync-split" });
     split.appendChild(await pane(t("conflictMine"), this.pair.original));
     split.appendChild(await pane(t("conflictCopy"), this.pair.copy));
 
-    const row = contentEl.createDiv();
-    row.style.display = "flex";
-    row.style.gap = "8px";
-    row.style.justifyContent = "flex-end";
-    row.style.flexWrap = "wrap";
+    const row = contentEl.createDiv({ cls: "cnr-od-sync-button-row cnr-od-sync-wrap" });
     const mk = (label: string, choice: ResolutionChoice, cta = false) => {
       const b = row.createEl("button", { text: label, cls: cta ? "mod-cta" : "" });
       b.onclick = async () => {
@@ -692,7 +668,7 @@ class SettingTab extends PluginSettingTab {
     // Single or dual target: each target picks its provider and can be
     // enabled independently (e.g. Google Drive + OneDrive double backup).
     s.targets.forEach((target, idx) => {
-      containerEl.createEl("h3", { text: t("syncTarget", { n: idx + 1 }) });
+      new Setting(containerEl).setName(t("syncTarget", { n: idx + 1 })).setHeading();
       new Setting(containerEl)
         .setName(t("enabled"))
         .addToggle((t) =>

@@ -1,0 +1,34 @@
+/* OD Sync modal layout (no inline styles; Obsidian directory requirement). */
+.cnr-od-sync-button-row {
+  display: flex;
+  gap: 8px;
+  justify-content: flex-end;
+}
+.cnr-od-sync-wrap {
+  flex-wrap: wrap;
+}
+.cnr-od-sync-conflict-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+.cnr-od-sync-modal-wide {
+  width: min(960px, 92vw);
+}
+.cnr-od-sync-split {
+  display: flex;
+  gap: 12px;
+}
+.cnr-od-sync-pane {
+  flex: 1 1 0;
+  min-width: 0;
+}
+.cnr-od-sync-conflict-pre {
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 50vh;
+  overflow: auto;
+  padding: 8px;
+  border: 1px solid var(--background-modifier-border);
+}
