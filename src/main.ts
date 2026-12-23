@@ -35,6 +35,7 @@ import {
   requestGoogleDeviceCode,
   requestMicrosoftDeviceCode,
   pollForRefreshToken,
+  fetchGoogleAccountEmail,
 } from "./deviceflow";
 import { resolveGoogleCredentials, hasSharedGoogleClient } from "./shared-client";
 
@@ -65,6 +66,8 @@ interface SyncTarget {
   clientId: string;
   clientSecret: string;
   refreshToken: string;
+  /** Display only: account email captured at sign-in (Google, best effort). */
+  accountEmail?: string;
   folderId: string;
   folderName: string;
 }
@@ -841,7 +844,9 @@ class SettingTab extends PluginSettingTab {
       const resolved = isGoogle ? resolveGoogleCredentials(target) : null;
       const statusEl = containerEl.createDiv({
         text: target.refreshToken
-          ? t("signedIn")
+          ? target.accountEmail
+            ? t("signedInAs", { email: target.accountEmail })
+            : t("signedIn")
           : isGoogle && resolved?.source === "none"
             ? t("notSignedInSharedMissing")
             : t("notSignedIn"),
@@ -875,8 +880,9 @@ class SettingTab extends PluginSettingTab {
               const copyBtn = statusEl.createEl("button", { text: t("copyCodeOpen") });
               copyBtn.onclick = async () => {
                 await navigator.clipboard.writeText(code.userCode).catch(() => {});
-                window.open(code.verificationUrl, "_blank");
+                new Notice(t("codeCopied"));
               };
+              // Open the verification page exactly once.
               window.open(code.verificationUrl, "_blank");
               target.refreshToken = await pollForRefreshToken(
                 target.provider,
@@ -884,8 +890,19 @@ class SettingTab extends PluginSettingTab {
                 code,
                 { httpFn: obsidianHttp },
               );
+              if (isGoogle) {
+                target.accountEmail = await fetchGoogleAccountEmail(
+                  { clientId: creds.clientId, clientSecret: creds.clientSecret },
+                  target.refreshToken,
+                  { httpFn: obsidianHttp },
+                );
+              }
               await this.plugin.saveData(s);
-              statusEl.setText(t("signedInCanSync"));
+              statusEl.setText(
+                target.accountEmail
+                  ? t("signedInAs", { email: target.accountEmail })
+                  : t("signedInCanSync"),
+              );
               new Notice(t("signedInNotice"));
               this.rerender();
             } catch (e) {
@@ -896,6 +913,18 @@ class SettingTab extends PluginSettingTab {
             }
           }),
         );
+
+      if (target.refreshToken) {
+        new Setting(containerEl).addButton((b) =>
+          b.setButtonText(t("signOut")).onClick(async () => {
+            target.refreshToken = "";
+            target.accountEmail = "";
+            await this.plugin.saveData(s);
+            new Notice(t("signedOut"));
+            this.rerender();
+          }),
+        );
+      }
 
       // Advanced (BYOK): own OAuth client, wizard steps, manual fields.
       const advanced = containerEl.createEl("details");

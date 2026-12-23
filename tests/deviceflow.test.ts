@@ -4,6 +4,7 @@ import {
   requestGoogleDeviceCode,
   requestMicrosoftDeviceCode,
   pollForRefreshToken,
+  fetchGoogleAccountEmail,
 } from "../src/deviceflow";
 import { bytesBody, makeHttpResponse, type HttpFn } from "../src/http";
 
@@ -75,4 +76,20 @@ test("microsoft device code + poll sends no client_secret", async () => {
     { httpFn: poll.fn, sleep: noSleep });
   assert.equal(rt, "ms-rt");
   assert.doesNotMatch(poll.calls[0].body, /client_secret/);
+});
+
+test("fetchGoogleAccountEmail: returns email, and empty on failure", async () => {
+  const ok = mockHttp([
+    { ok: true, json: { access_token: "at" } },
+    { ok: true, json: { user: { emailAddress: "a@example.com" } } },
+  ]);
+  assert.equal(
+    await fetchGoogleAccountEmail({ clientId: "c", clientSecret: "s" }, "rt", { httpFn: ok.fn }),
+    "a@example.com",
+  );
+  const bad = mockHttp([{ ok: false, json: { error: "invalid_grant" } }]);
+  assert.equal(
+    await fetchGoogleAccountEmail({ clientId: "c", clientSecret: "s" }, "rt", { httpFn: bad.fn }),
+    "",
+  );
 });

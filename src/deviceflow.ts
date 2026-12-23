@@ -135,3 +135,34 @@ export async function pollForRefreshToken(
     throw new Error(`Sign-in failed: ${err || "unknown error"}`);
   }
 }
+
+/** Best-effort account email for display in settings (Google only).
+ *  Exchanges the refresh token and asks Drive about the user.
+ *  Returns "" when the scope/endpoint does not allow it — sign-in
+ *  itself never depends on this. */
+export async function fetchGoogleAccountEmail(
+  creds: { clientId: string; clientSecret: string },
+  refreshToken: string,
+  deps: DeviceFlowDeps,
+): Promise<string> {
+  try {
+    const { ok, json } = await postForm(deps.httpFn, "https://oauth2.googleapis.com/token", {
+      client_id: creds.clientId,
+      client_secret: creds.clientSecret,
+      refresh_token: refreshToken,
+      grant_type: "refresh_token",
+    });
+    const access = strField(json, "access_token");
+    if (!ok || !access) return "";
+    const res = await deps.httpFn({
+      url: "https://www.googleapis.com/drive/v3/about?fields=user(emailAddress)",
+      method: "GET",
+      headers: { Authorization: `Bearer ${access}` },
+    });
+    if (!isOkStatus(res.status)) return "";
+    const about = res.json<{ user?: { emailAddress?: string } }>();
+    return about.user?.emailAddress ?? "";
+  } catch {
+    return "";
+  }
+}
