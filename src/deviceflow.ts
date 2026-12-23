@@ -2,6 +2,8 @@
 // User pastes their own client ID/secret once, presses Sign in, enters the
 // short code in a browser; the plugin polls and stores the refresh token
 // itself. No scripts, no manual token handling.
+import { formBody, isOkStatus, type HttpFn } from "./http";
+
 export interface DeviceCode {
   deviceCode: string;
   userCode: string;
@@ -11,43 +13,56 @@ export interface DeviceCode {
 }
 
 export interface DeviceFlowDeps {
-  fetchFn?: typeof fetch;
+  httpFn: HttpFn;
   sleep?: (ms: number) => Promise<void>;
   now?: () => number;
+}
+
+function strField(
+  json: Record<string, unknown>,
+  key: string,
+  fallback = "",
+): string {
+  const v = json[key];
+  return typeof v === "string" ? v : fallback;
 }
 
 const GOOGLE_SCOPE = "https://www.googleapis.com/auth/drive.file";
 const MS_SCOPE = "Files.ReadWrite.AppFolder offline_access";
 
 async function postForm(
-  fetchFn: typeof fetch,
+  httpFn: HttpFn,
   url: string,
   params: Record<string, string>,
 ): Promise<{ ok: boolean; status: number; json: Record<string, unknown> }> {
-  const res = await fetchFn(url, {
+  const res = await httpFn({
+    url,
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body: new URLSearchParams(params),
+    body: formBody(params),
   });
-  const json = (await res.json().catch(() => ({}))) as Record<string, unknown>;
-  return { ok: res.ok, status: res.status, json };
+  let json: Record<string, unknown> = {};
+  try {
+    json = res.json<Record<string, unknown>>();
+  } catch { /* non-JSON error body */ }
+  return { ok: isOkStatus(res.status), status: res.status, json };
 }
 
 export async function requestGoogleDeviceCode(
   clientId: string,
-  deps: DeviceFlowDeps = {},
+  deps: DeviceFlowDeps,
 ): Promise<DeviceCode> {
-  const fetchFn = deps.fetchFn ?? ((...a) => fetch(...a));
+  const httpFn = deps.httpFn;
   const { ok, status, json } = await postForm(
-    fetchFn,
+    httpFn,
     "https://oauth2.googleapis.com/device/code",
     { client_id: clientId, scope: GOOGLE_SCOPE },
   );
-  if (!ok) throw new Error(`Google device code request failed: ${status} ${String(json.error ?? "")}`);
+  if (!ok) throw new Error(`Google device code request failed: ${status} ${strField(json, "error")}`);
   return {
-    deviceCode: String(json.device_code),
-    userCode: String(json.user_code),
-    verificationUrl: String(json.verification_url ?? "https://www.google.com/device"),
+    deviceCode: strField(json, "device_code"),
+    userCode: strField(json, "user_code"),
+    verificationUrl: strField(json, "verification_url", "https://www.google.com/device"),
     expiresInSec: Number(json.expires_in ?? 1800),
     intervalSec: Number(json.interval ?? 5),
   };
@@ -56,19 +71,19 @@ export async function requestGoogleDeviceCode(
 export async function requestMicrosoftDeviceCode(
   clientId: string,
   tenant: string,
-  deps: DeviceFlowDeps = {},
+  deps: DeviceFlowDeps,
 ): Promise<DeviceCode> {
-  const fetchFn = deps.fetchFn ?? ((...a) => fetch(...a));
+  const httpFn = deps.httpFn;
   const { ok, status, json } = await postForm(
-    fetchFn,
+    httpFn,
     `https://login.microsoftonline.com/${tenant || "common"}/oauth2/v2.0/devicecode`,
     { client_id: clientId, scope: MS_SCOPE },
   );
-  if (!ok) throw new Error(`Microsoft device code request failed: ${status} ${String(json.error ?? "")}`);
+  if (!ok) throw new Error(`Microsoft device code request failed: ${status} ${strField(json, "error")}`);
   return {
-    deviceCode: String(json.device_code),
-    userCode: String(json.user_code),
-    verificationUrl: String(json.verification_uri ?? "https://microsoft.com/devicelogin"),
+    deviceCode: strField(json, "device_code"),
+    userCode: strField(json, "user_code"),
+    verificationUrl: strField(json, "verification_uri", "https://microsoft.com/devicelogin"),
     expiresInSec: Number(json.expires_in ?? 900),
     intervalSec: Number(json.interval ?? 5),
   };
@@ -81,10 +96,10 @@ export async function pollForRefreshToken(
   provider: "google-drive" | "onedrive",
   creds: { clientId: string; clientSecret: string; tenant?: string },
   code: DeviceCode,
-  deps: DeviceFlowDeps = {},
+  deps: DeviceFlowDeps,
 ): Promise<string> {
-  const fetchFn = deps.fetchFn ?? ((...a) => fetch(...a));
-  const sleep = deps.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
+  const httpFn = deps.httpFn;
+  const sleep = deps.sleep ?? ((ms) => new Promise((r) => window.setTimeout(r, ms)));
   const now = deps.now ?? (() => Date.now());
   const url =
     provider === "google-drive"
@@ -109,9 +124,9 @@ export async function pollForRefreshToken(
   for (;;) {
     await sleep(interval * 1000);
     if (now() > deadline) throw new Error("Sign-in code expired. Press Sign in again.");
-    const { ok, json } = await postForm(fetchFn, url, params);
-    if (ok && json.refresh_token) return String(json.refresh_token);
-    const err = String(json.error ?? "");
+    const { ok, json } = await postForm(httpFn, url, params);
+    if (ok && typeof json.refresh_token === "string") return json.refresh_token;
+    const err = strField(json, "error");
     if (err === "authorization_pending") continue;
     if (err === "slow_down") { interval += 5; continue; }
     if (err === "expired_token") throw new Error("Sign-in code expired. Press Sign in again.");

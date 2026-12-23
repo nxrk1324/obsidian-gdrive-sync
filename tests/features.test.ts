@@ -203,6 +203,8 @@ test("case conflict Note.md vs note.md aborts with warning, no overwrite", async
 });
 
 test("debouncer: repeated edits fire once after quiet period", async () => {
+  // Debouncer uses window.setTimeout (Obsidian popout-safe); stub in Node.
+  (globalThis as { window?: unknown }).window = globalThis;
   let calls = 0;
   const d = new Debouncer(30, () => calls++);
   d.schedule();

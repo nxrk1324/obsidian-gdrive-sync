@@ -84,6 +84,7 @@ function engine(
     targetId: "default",
     deviceName: "claw",
     includeObsidianDir: false,
+    configDir: ".obsidian",
     mode: "full",
     now: () => 1_700_000_000_000,
     ...extra,

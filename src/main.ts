@@ -6,7 +6,11 @@ import {
   PluginSettingTab,
   Setting,
   getLanguage,
+  requestUrl,
+  requireApiVersion,
+  type SettingDefinitionItem,
 } from "obsidian";
+import { bytesBody, makeHttpResponse, type HttpFn } from "./http";
 import {
   makeTranslator,
   resolveLanguage,
@@ -33,6 +37,18 @@ import {
   pollForRefreshToken,
 } from "./deviceflow";
 import { resolveGoogleCredentials, hasSharedGoogleClient } from "./shared-client";
+
+/** Production HTTP via Obsidian requestUrl: no CORS, mobile-safe. */
+const obsidianHttp: HttpFn = async (req) => {
+  const res = await requestUrl({
+    url: req.url,
+    method: req.method ?? "GET",
+    headers: req.headers,
+    body: req.body,
+    throw: false,
+  });
+  return makeHttpResponse(res.status, res.headers, res.arrayBuffer);
+};
 
 // One sync target = one Google account + one Drive folder.
 // Settings hold a list so multiple targets can be added later;
@@ -130,10 +146,7 @@ class VaultLocalStore implements LocalStore {
   async write(path: string, data: Uint8Array): Promise<void> {
     const dir = path.slice(0, path.lastIndexOf("/"));
     if (dir && !(await this.adapter.exists(dir))) await this.adapter.mkdir(dir);
-    await this.adapter.writeBinary(
-      path,
-      data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength) as ArrayBuffer,
-    );
+    await this.adapter.writeBinary(path, bytesBody(data));
   }
 
   async remove(path: string): Promise<void> {
@@ -201,7 +214,8 @@ export default class GDriveSyncPlugin extends Plugin {
   }
 
   async onload(): Promise<void> {
-    this.settings = { ...DEFAULT_SETTINGS, ...(await this.loadData()) };
+    const saved = (await this.loadData()) as unknown as Partial<Settings> | null;
+    this.settings = { ...DEFAULT_SETTINGS, ...(saved ?? {}) };
     this.status.lastSyncAt = this.settings.lastSyncAt ?? 0;
     this.addSettingTab(new SettingTab(this.app, this));
     this.statusBarEl = this.addStatusBarItem();
@@ -294,8 +308,8 @@ export default class GDriveSyncPlugin extends Plugin {
             : { ...target };
         const remote: StorageProvider =
           target.provider === "onedrive"
-            ? new OneDriveRemoteStore(creds)
-            : new DriveRemoteStore(creds, async (folderId) => {
+            ? new OneDriveRemoteStore(creds, obsidianHttp)
+            : new DriveRemoteStore(creds, obsidianHttp, async (folderId) => {
                 target.folderId = folderId;
                 await this.saveData(this.settings);
               });
@@ -303,6 +317,7 @@ export default class GDriveSyncPlugin extends Plugin {
           targetId: target.id,
           deviceName: this.settings.deviceName,
           includeObsidianDir: this.settings.includeObsidianDir,
+          configDir: this.app.vault.configDir,
           mode,
           onWarning: (msg) => new Notice(`OD Sync: ${msg}`),
         });
@@ -570,9 +585,126 @@ class SettingTab extends PluginSettingTab {
     super(app, plugin);
   }
 
+  /** Legacy imperative rendering for Obsidian < 1.13 (display fallback). */
   display(): void {
     const { containerEl } = this;
     containerEl.empty();
+    this.renderGeneral(containerEl);
+    this.renderTargets(containerEl);
+  }
+
+  /** Re-render after a structural change (language/provider/sign-in). */
+  private rerender(): void {
+    if (requireApiVersion("1.13.0")) {
+      this.update();
+    } else {
+      this.rerender();
+    }
+  }
+
+  /**
+   * Declarative settings (Obsidian 1.13+): simple controls bind directly
+   * to plugin.settings; the sync-target sections (sign-in wizard, BYOK
+   * fields) render imperatively inside one render row. Older Obsidian
+   * ignores this and uses display() above.
+   */
+  getSettingDefinitions(): SettingDefinitionItem[] {
+    const t = this.plugin.t;
+    return [
+      {
+        name: t("settingsLanguage"),
+        desc: t("settingsLanguageDesc"),
+        control: {
+          type: "dropdown",
+          key: "language",
+          options: {
+            auto: t("languageAuto"),
+            en: "English",
+            "zh-TW": "繁體中文",
+          },
+        },
+      },
+      {
+        name: t("pollInterval"),
+        desc: t("pollIntervalDesc"),
+        control: { type: "slider", key: "pollMinutes", min: 1, max: 30, step: 1 },
+      },
+      {
+        name: t("deviceName"),
+        desc: t("deviceNameDesc"),
+        control: { type: "text", key: "deviceName" },
+      },
+      { name: t("pullOnOpen"), control: { type: "toggle", key: "pullOnOpen" } },
+      { name: t("pushOnClose"), control: { type: "toggle", key: "pushOnClose" } },
+      {
+        name: t("autoPush"),
+        desc: t("autoPushDesc"),
+        control: { type: "toggle", key: "autoPushOnEdit" },
+      },
+      {
+        name: t("autoPushDelay"),
+        control: { type: "slider", key: "autoPushDelaySec", min: 10, max: 300, step: 5 },
+      },
+      {
+        name: t("syncObsidianDir"),
+        desc: t("syncObsidianDirDesc"),
+        control: { type: "toggle", key: "includeObsidianDir" },
+      },
+      {
+        name: t("syncTargets"),
+        render: (setting, group) => {
+          setting.settingEl.addClass("cnr-od-sync-hidden-row");
+          const host = group.listEl.createDiv();
+          this.renderTargets(host);
+          return () => host.remove();
+        },
+      },
+    ];
+  }
+
+  getControlValue(key: string): unknown {
+    return (this.plugin.settings as unknown as Record<string, unknown>)[key];
+  }
+
+  async setControlValue(key: string, value: unknown): Promise<void> {
+    const s = this.plugin.settings;
+    switch (key) {
+      case "language":
+        s.language = value as LanguageSetting;
+        break;
+      case "pollMinutes":
+        s.pollMinutes = Number(value);
+        break;
+      case "deviceName":
+        s.deviceName = String(value) || "device";
+        break;
+      case "pullOnOpen":
+        s.pullOnOpen = Boolean(value);
+        break;
+      case "pushOnClose":
+        s.pushOnClose = Boolean(value);
+        break;
+      case "autoPushOnEdit":
+        s.autoPushOnEdit = Boolean(value);
+        break;
+      case "autoPushDelaySec":
+        s.autoPushDelaySec = Number(value);
+        break;
+      case "includeObsidianDir":
+        s.includeObsidianDir = Boolean(value);
+        break;
+      default:
+        return;
+    }
+    await this.plugin.saveData(s);
+    if (key === "pollMinutes") this.plugin.restartPolling();
+    if (key === "language") {
+      this.plugin.refreshStatusBar();
+      this.rerender();
+    }
+  }
+
+  private renderGeneral(containerEl: HTMLElement): void {
     const s = this.plugin.settings;
     const t = this.plugin.t;
 
@@ -589,7 +721,7 @@ class SettingTab extends PluginSettingTab {
             s.language = v as LanguageSetting;
             await this.plugin.saveData(s);
             this.plugin.refreshStatusBar();
-            this.display();
+            this.rerender();
           }),
       );
 
@@ -600,7 +732,6 @@ class SettingTab extends PluginSettingTab {
         slider
           .setLimits(1, 30, 1)
           .setValue(s.pollMinutes)
-          .setDynamicTooltip()
           .onChange(async (v) => {
             s.pollMinutes = v;
             await this.plugin.saveData(s);
@@ -649,7 +780,6 @@ class SettingTab extends PluginSettingTab {
         slider
           .setLimits(10, 300, 5)
           .setValue(s.autoPushDelaySec)
-          .setDynamicTooltip()
           .onChange(async (v) => {
             s.autoPushDelaySec = v;
             await this.plugin.saveData(s);
@@ -664,6 +794,11 @@ class SettingTab extends PluginSettingTab {
           await this.plugin.saveData(s);
         }),
       );
+  }
+
+  private renderTargets(containerEl: HTMLElement): void {
+    const s = this.plugin.settings;
+    const t = this.plugin.t;
 
     // Single or dual target: each target picks its provider and can be
     // enabled independently (e.g. Google Drive + OneDrive double backup).
@@ -688,7 +823,7 @@ class SettingTab extends PluginSettingTab {
               target.provider = v as SyncTarget["provider"];
               target.id = v;
               await this.plugin.saveData(s);
-              this.display();
+              this.rerender();
             }),
         );
 
@@ -696,7 +831,7 @@ class SettingTab extends PluginSettingTab {
       // Azure app) lives in the Advanced section below.
       const isGoogle = target.provider === "google-drive";
       const resolved = isGoogle ? resolveGoogleCredentials(target) : null;
-      const statusEl = containerEl.createEl("div", {
+      const statusEl = containerEl.createDiv({
         text: target.refreshToken
           ? t("signedIn")
           : isGoogle && resolved?.source === "none"
@@ -722,8 +857,10 @@ class SettingTab extends PluginSettingTab {
             b.setDisabled(true);
             try {
               const code = isGoogle
-                ? await requestGoogleDeviceCode(creds.clientId)
-                : await requestMicrosoftDeviceCode(creds.clientId, target.tenant);
+                ? await requestGoogleDeviceCode(creds.clientId, { httpFn: obsidianHttp })
+                : await requestMicrosoftDeviceCode(creds.clientId, target.tenant, {
+                    httpFn: obsidianHttp,
+                  });
               statusEl.empty();
               statusEl.appendText(t("enterCodeAt", { url: code.verificationUrl }));
               statusEl.createEl("strong", { text: code.userCode });
@@ -737,11 +874,12 @@ class SettingTab extends PluginSettingTab {
                 target.provider,
                 { clientId: creds.clientId, clientSecret: creds.clientSecret, tenant: target.tenant },
                 code,
+                { httpFn: obsidianHttp },
               );
               await this.plugin.saveData(s);
               statusEl.setText(t("signedInCanSync"));
               new Notice(t("signedInNotice"));
-              this.display();
+              this.rerender();
             } catch (e) {
               statusEl.setText(t("signInFailedStatus", { error: String(e) }));
               new Notice(t("signInFailed", { error: String(e) }));
@@ -766,13 +904,13 @@ class SettingTab extends PluginSettingTab {
             t.setValue(resolved?.source === "own").onChange(async (v) => {
               target.useOwnClient = v;
               await this.plugin.saveData(s);
-              this.display();
+              this.rerender();
             }),
           );
       }
-      const steps = advanced.createEl("div");
+      const steps = advanced.createDiv();
       const step = (text: string, href?: string, linkText?: string) => {
-        const li = steps.createEl("div", { text });
+        const li = steps.createDiv({ text });
         if (href) {
           li.appendText(" ");
           li.createEl("a", { text: linkText ?? t("open"), href });

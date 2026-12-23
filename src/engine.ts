@@ -31,6 +31,7 @@ export interface LocalStore {
 
 import { LOCK_NAME, type StorageProvider } from "./provider";
 import { isTextPath, threeWayMerge } from "./merge";
+import { bytesBody, parseJson } from "./http";
 /** Engine depends only on the provider abstraction (Drive / OneDrive / mock). */
 export type RemoteStore = StorageProvider;
 
@@ -76,6 +77,8 @@ export interface SyncOptions {
   targetId: string;
   deviceName: string;
   includeObsidianDir: boolean;
+  /** Vault config folder (Vault#configDir); excluded unless includeObsidianDir. */
+  configDir?: string;
   mode: "full" | "pull" | "push";
   now?: () => number;
   /** Test hook: throw after N completed actions to simulate a crash. */
@@ -86,7 +89,7 @@ export interface SyncOptions {
 }
 
 export async function sha256(data: Uint8Array): Promise<string> {
-  const buf = await crypto.subtle.digest("SHA-256", data as BufferSource);
+  const buf = await crypto.subtle.digest("SHA-256", bytesBody(data));
   return [...new Uint8Array(buf)]
     .map((b) => b.toString(16).padStart(2, "0"))
     .join("");
@@ -142,7 +145,12 @@ export class SyncEngine {
   }
 
   private included(path: string): boolean {
-    if (!this.opts.includeObsidianDir && path.startsWith(".obsidian/"))
+    const configDir = this.opts.configDir;
+    if (
+      !this.opts.includeObsidianDir &&
+      configDir &&
+      (path === configDir || path.startsWith(`${configDir}/`))
+    )
       return false;
     return true;
   }
@@ -164,13 +172,13 @@ export class SyncEngine {
 
   private async loadLocalManifest(): Promise<Manifest> {
     const raw = await this.local.readState(this.stateName("manifest"));
-    return raw ? (JSON.parse(raw) as Manifest) : emptyManifest(this.opts.targetId);
+    return raw ? parseJson<Manifest>(raw) : emptyManifest(this.opts.targetId);
   }
 
   /** Base text snapshots (last synced content) enable three-way merge. */
   private async loadBaseSnapshots(): Promise<Record<string, string>> {
     const raw = await this.local.readState(this.stateName("base"));
-    return raw ? (JSON.parse(raw) as Record<string, string>) : {};
+    return raw ? parseJson<Record<string, string>>(raw) : {};
   }
 
   private async saveBaseSnapshots(next: Manifest): Promise<void> {
@@ -417,8 +425,15 @@ export class SyncEngine {
     const existing = (await this.remote.list()).find((f) => f.name === LOCK_NAME);
     if (existing) {
       try {
-        const lock = JSON.parse(new TextDecoder().decode(await this.remote.download(existing.id)));
-        if (lock.expiresAt > now && lock.device !== this.opts.deviceName) return null;
+        const lock = parseJson<{ expiresAt?: unknown; device?: unknown }>(
+          new TextDecoder().decode(await this.remote.download(existing.id)),
+        );
+        if (
+          typeof lock.expiresAt === "number" &&
+          lock.expiresAt > now &&
+          lock.device !== this.opts.deviceName
+        )
+          return null;
       } catch { /* unreadable lock: treat as expired */ }
     }
     const id = await this.remote.upload(
@@ -430,7 +445,9 @@ export class SyncEngine {
     );
     // Re-read to detect a simultaneous pusher winning the race.
     try {
-      const back = JSON.parse(new TextDecoder().decode(await this.remote.download(id)));
+      const back = parseJson<{ token?: unknown }>(
+        new TextDecoder().decode(await this.remote.download(id)),
+      );
       if (back.token !== token) return null;
     } catch { return null; }
     return { id, token };
@@ -483,7 +500,7 @@ export class SyncEngine {
     let resumed = false;
 
     if (existingRaw) {
-      journal = JSON.parse(existingRaw) as Journal;
+      journal = parseJson<Journal>(existingRaw);
       resumed = journal.actions.some((a) => !a.done);
     } else {
       const base = await this.loadLocalManifest();

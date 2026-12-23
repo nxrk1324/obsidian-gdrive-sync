@@ -201,6 +201,7 @@ src/merge.ts     三方合併（段落合併 / 尾端追加 / 同行衝突）
 src/debounce.ts  編輯後自動推送的 debounce
 src/main.ts      Obsidian 外掛殼：設定、指令、輪詢、自動推送
 src/deviceflow.ts 裝置代碼登入（Google/Microsoft），設定精靈在 main.ts
+src/http.ts       HTTP 抽象層；正式版使用 Obsidian requestUrl
 src/shared-client.ts 共用一鍵登入 OAuth client（內嵌）與 BYOK 選擇邏輯
 src/i18n.ts      英文／繁體中文介面文字
 src/status.ts    狀態列狀態與格式

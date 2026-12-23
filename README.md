@@ -217,6 +217,7 @@ src/merge.ts     Three-way merge (paragraph merge / append / same-line conflict)
 src/debounce.ts  Auto-push debounce
 src/main.ts      Obsidian shell: settings, commands, status bar, modals, polling, auto-push
 src/deviceflow.ts Device-code sign-in (Google/Microsoft); wizard UI in main.ts
+src/http.ts       HTTP abstraction; production uses Obsidian requestUrl
 src/shared-client.ts Shared one-click OAuth client (embedded) + BYOK selection
 src/i18n.ts      English / 繁體中文 UI strings
 src/status.ts    Status-bar state and formatting

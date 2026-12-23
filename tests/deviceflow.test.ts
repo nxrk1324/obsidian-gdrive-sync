@@ -5,24 +5,29 @@ import {
   requestMicrosoftDeviceCode,
   pollForRefreshToken,
 } from "../src/deviceflow";
+import { bytesBody, makeHttpResponse, type HttpFn } from "../src/http";
 
-function mockFetch(responses: { ok: boolean; status?: number; json: unknown }[]) {
+function mockHttp(responses: { ok: boolean; status?: number; json: unknown }[]) {
   const calls: { url: string; body: string }[] = [];
   let i = 0;
-  const fn = (async (url: string, init: RequestInit) => {
-    calls.push({ url: String(url), body: String(init.body) });
+  const fn: HttpFn = async (req) => {
+    calls.push({ url: req.url, body: String(req.body) });
     const r = responses[Math.min(i++, responses.length - 1)];
-    return { ok: r.ok, status: r.status ?? (r.ok ? 200 : 400), json: async () => r.json };
-  }) as unknown as typeof fetch;
+    return makeHttpResponse(
+      r.status ?? (r.ok ? 200 : 400),
+      {},
+      bytesBody(new TextEncoder().encode(JSON.stringify(r.json))),
+    );
+  };
   return { fn, calls };
 }
 const noSleep = async () => {};
 
 test("google device code request sends client_id and drive.file scope", async () => {
-  const { fn, calls } = mockFetch([{ ok: true, json: {
+  const { fn, calls } = mockHttp([{ ok: true, json: {
     device_code: "dc", user_code: "ABCD-EFGH",
     verification_url: "https://www.google.com/device", expires_in: 1800, interval: 5 } }]);
-  const code = await requestGoogleDeviceCode("cid", { fetchFn: fn });
+  const code = await requestGoogleDeviceCode("cid", { httpFn: fn });
   assert.equal(code.userCode, "ABCD-EFGH");
   assert.match(calls[0].url, /oauth2\.googleapis\.com\/device\/code/);
   assert.match(calls[0].body, /client_id=cid/);
@@ -30,7 +35,7 @@ test("google device code request sends client_id and drive.file scope", async ()
 });
 
 test("poll: pending -> slow_down -> success returns refresh token", async () => {
-  const { fn, calls } = mockFetch([
+  const { fn, calls } = mockHttp([
     { ok: false, json: { error: "authorization_pending" } },
     { ok: false, json: { error: "slow_down" } },
     { ok: true, json: { access_token: "at", refresh_token: "rt-123" } },
@@ -39,7 +44,7 @@ test("poll: pending -> slow_down -> success returns refresh token", async () => 
   const rt = await pollForRefreshToken("google-drive",
     { clientId: "cid", clientSecret: "sec" },
     { deviceCode: "dc", userCode: "U", verificationUrl: "v", expiresInSec: 1800, intervalSec: 5 },
-    { fetchFn: fn, sleep: async (ms) => { sleeps.push(ms); } });
+    { httpFn: fn, sleep: async (ms) => { sleeps.push(ms); } });
   assert.equal(rt, "rt-123");
   assert.equal(calls.length, 3);
   assert.deepEqual(sleeps, [5000, 5000, 10000]); // slow_down adds 5s
@@ -49,25 +54,25 @@ test("poll: pending -> slow_down -> success returns refresh token", async () => 
 
 test("poll: expired and declined throw clear errors", async () => {
   const code = { deviceCode: "dc", userCode: "U", verificationUrl: "v", expiresInSec: 60, intervalSec: 5 };
-  const exp = mockFetch([{ ok: false, json: { error: "expired_token" } }]);
+  const exp = mockHttp([{ ok: false, json: { error: "expired_token" } }]);
   await assert.rejects(pollForRefreshToken("google-drive",
-    { clientId: "c", clientSecret: "s" }, code, { fetchFn: exp.fn, sleep: noSleep }), /expired/);
-  const den = mockFetch([{ ok: false, json: { error: "access_denied" } }]);
+    { clientId: "c", clientSecret: "s" }, code, { httpFn: exp.fn, sleep: noSleep }), /expired/);
+  const den = mockHttp([{ ok: false, json: { error: "access_denied" } }]);
   await assert.rejects(pollForRefreshToken("google-drive",
-    { clientId: "c", clientSecret: "s" }, code, { fetchFn: den.fn, sleep: noSleep }), /declined/);
+    { clientId: "c", clientSecret: "s" }, code, { httpFn: den.fn, sleep: noSleep }), /declined/);
 });
 
 test("microsoft device code + poll sends no client_secret", async () => {
-  const req = mockFetch([{ ok: true, json: {
+  const req = mockHttp([{ ok: true, json: {
     device_code: "dc", user_code: "XYZ",
     verification_uri: "https://microsoft.com/devicelogin", expires_in: 900, interval: 5 } }]);
-  const code = await requestMicrosoftDeviceCode("cid", "common", { fetchFn: req.fn });
+  const code = await requestMicrosoftDeviceCode("cid", "common", { httpFn: req.fn });
   assert.equal(code.verificationUrl, "https://microsoft.com/devicelogin");
   assert.match(req.calls[0].url, /login\.microsoftonline\.com\/common\/oauth2\/v2\.0\/devicecode/);
-  const poll = mockFetch([{ ok: true, json: { refresh_token: "ms-rt" } }]);
+  const poll = mockHttp([{ ok: true, json: { refresh_token: "ms-rt" } }]);
   const rt = await pollForRefreshToken("onedrive",
     { clientId: "cid", clientSecret: "sec", tenant: "common" }, code,
-    { fetchFn: poll.fn, sleep: noSleep });
+    { httpFn: poll.fn, sleep: noSleep });
   assert.equal(rt, "ms-rt");
   assert.doesNotMatch(poll.calls[0].body, /client_secret/);
 });

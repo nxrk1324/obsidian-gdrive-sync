@@ -1,7 +1,7 @@
 // Debounce helper for auto-push after editing: every edit resets the
 // timer, the callback fires once after `delayMs` of quiet.
 export class Debouncer {
-  private timer: ReturnType<typeof setTimeout> | null = null;
+  private timer: number | null = null;
   constructor(
     private delayMs: number,
     private fn: () => void,
@@ -11,13 +11,13 @@ export class Debouncer {
   }
   schedule(): void {
     this.cancel();
-    this.timer = setTimeout(() => {
+    this.timer = window.setTimeout(() => {
       this.timer = null;
       this.fn();
     }, this.delayMs);
   }
   cancel(): void {
-    if (this.timer !== null) clearTimeout(this.timer);
+    if (this.timer !== null) window.clearTimeout(this.timer);
     this.timer = null;
   }
   get pending(): boolean {

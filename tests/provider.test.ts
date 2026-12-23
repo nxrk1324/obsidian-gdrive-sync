@@ -3,19 +3,24 @@ import assert from "node:assert/strict";
 import { OneDriveRemoteStore } from "../src/onedrive";
 import { DriveRemoteStore } from "../src/drive";
 import { SyncEngine, type LocalStore } from "../src/engine";
+import { bytesBody, makeHttpResponse, type HttpFn } from "../src/http";
+
+const textBody = (t: string) => bytesBody(new TextEncoder().encode(t));
 
 // Fake Microsoft Graph + token endpoint, recording every request.
 function fakeGraph() {
   const calls: { url: string; method: string }[] = [];
   const files = new Map<string, { id: string; name: string; data: Uint8Array }>();
   let seq = 0;
-  const fetchFn = (async (url: string, init: RequestInit = {}) => {
-    const method = init.method ?? "GET";
+  const httpFn: HttpFn = async (req) => {
+    const url = req.url;
+    const method = req.method ?? "GET";
+    const body = req.body;
     calls.push({ url, method });
     const json = (obj: unknown, status = 200) =>
-      new Response(JSON.stringify(obj), { status });
+      makeHttpResponse(status, {}, textBody(JSON.stringify(obj)));
     if (url.includes("login.microsoftonline.com")) {
-      assert.match(String(init.body), /Files\.ReadWrite\.AppFolder/);
+      assert.match(String(body), /Files\.ReadWrite\.AppFolder/);
       return json({ access_token: "fake", expires_in: 3600 });
     }
     if (url.endsWith("/children?$select=id,name,size,lastModifiedDateTime&$top=1000")) {
@@ -30,22 +35,22 @@ function fakeGraph() {
       const name = decodeURIComponent(put[1]);
       const existing = [...files.values()].find((f) => f.name === name);
       const id = existing?.id ?? `od-${++seq}`;
-      files.set(id, { id, name, data: init.body as Uint8Array });
+      files.set(id, { id, name, data: new Uint8Array(body as ArrayBuffer) });
       return json({ id });
     }
     const content = url.match(/\/items\/(.+)\/content$/);
     if (content) {
       const f = files.get(content[1]);
-      return f ? new Response(f.data as BodyInit) : new Response("nf", { status: 404 });
+      return f ? makeHttpResponse(200, {}, bytesBody(f.data)) : makeHttpResponse(404, {}, textBody("nf"));
     }
     const del = url.match(/\/items\/(.+)$/);
     if (del && method === "DELETE") {
       files.delete(del[1]);
-      return new Response(null, { status: 204 });
+      return makeHttpResponse(204, {}, new ArrayBuffer(0));
     }
-    return new Response("unhandled " + url, { status: 500 });
-  }) as typeof fetch;
-  return { calls, files, fetchFn };
+    return makeHttpResponse(500, {}, textBody("unhandled " + url));
+  };
+  return { calls, files, httpFn };
 }
 
 class MockLocal implements LocalStore {
@@ -61,10 +66,10 @@ class MockLocal implements LocalStore {
 }
 
 test("OneDrive provider: upload/list/download/delete via Graph approot", async () => {
-  const { fetchFn, calls } = fakeGraph();
+  const { httpFn, calls } = fakeGraph();
   const od = new OneDriveRemoteStore(
     { clientId: "cid", clientSecret: "sec", refreshToken: "rt", tenant: "common" },
-    fetchFn,
+    httpFn,
   );
   assert.equal(od.kind, "onedrive");
   const id = await od.upload("folder/note.md", new TextEncoder().encode("hi"));
@@ -77,10 +82,10 @@ test("OneDrive provider: upload/list/download/delete via Graph approot", async (
 });
 
 test("engine syncs identically against OneDrive provider (dual-target ready)", async () => {
-  const { fetchFn } = fakeGraph();
+  const { httpFn } = fakeGraph();
   const od = new OneDriveRemoteStore(
     { clientId: "cid", clientSecret: "sec", refreshToken: "rt", tenant: "common" },
-    fetchFn,
+    httpFn,
   );
   const a = new MockLocal();
   a.files.set("note.md", new TextEncoder().encode("via onedrive"));
@@ -109,47 +114,43 @@ test("Google Drive: file over multipart limit uses resumable chunks", async () =
   const data = bigData(9 * 1024 * 1024 + 123); // > 4MiB limit, 2 chunks
   const received: { range: string; body: Uint8Array }[] = [];
   let chunkPuts = 0;
-  const fetchFn = (async (url: string, init: RequestInit = {}) => {
-    const json = (obj: unknown, status = 200, headers?: HeadersInit) =>
-      new Response(JSON.stringify(obj), { status, headers });
+  const httpFn: HttpFn = async (req) => {
+    const url = req.url;
+    const headers = req.headers ?? {};
+    const body = req.body;
+    const json = (obj: unknown, status = 200, hdrs: Record<string, string> = {}) =>
+      makeHttpResponse(status, hdrs, textBody(JSON.stringify(obj)));
     if (url.includes("oauth2.googleapis.com")) {
       return json({ access_token: "fake", expires_in: 3600 });
     }
     if (url.includes("uploadType=resumable")) {
       assert.equal(
-        (init.headers as Record<string, string>)["X-Upload-Content-Length"],
+        headers["X-Upload-Content-Length"],
         String(data.length),
       );
-      return new Response(null, {
-        status: 200,
-        headers: { Location: "https://upload.example/session-1" },
-      });
+      return makeHttpResponse(200, { Location: "https://upload.example/session-1" }, new ArrayBuffer(0));
     }
     if (url === "https://upload.example/session-1") {
       chunkPuts++;
-      const range = (init.headers as Record<string, string>)["Content-Range"];
+      const range = headers["Content-Range"];
       // First chunk: simulate a transient 500, client must retry it.
-      if (chunkPuts === 1) return new Response("boom", { status: 500 });
-      received.push({ range, body: init.body as Uint8Array });
+      if (chunkPuts === 1) return makeHttpResponse(500, {}, textBody("boom"));
+      received.push({ range, body: new Uint8Array(body as ArrayBuffer) });
       const m = range.match(/bytes (\d+)-(\d+)\/(\d+)/)!;
       const end = Number(m[2]);
       if (end + 1 < data.length) {
-        return new Response(null, {
-          status: 308,
-          headers: { Range: `bytes=0-${end}` },
-        });
+        return makeHttpResponse(308, { Range: `bytes=0-${end}` }, new ArrayBuffer(0));
       }
       return json({ id: "drive-big-1" }, 201);
     }
-    return new Response("unhandled " + url, { status: 500 });
-  }) as typeof fetch;
+    return makeHttpResponse(500, {}, textBody("unhandled " + url));
+  };
   const drive = new DriveRemoteStore(
     {
       clientId: "cid", clientSecret: "sec", refreshToken: "rt",
       folderId: "folder-1", folderName: "vault",
     },
-    undefined,
-    fetchFn,
+    httpFn,
   );
   const id = await drive.upload("images/big.png", data);
   assert.equal(id, "drive-big-1");
@@ -165,35 +166,35 @@ test("Google Drive: file over multipart limit uses resumable chunks", async () =
 test("OneDrive: file over simple limit uses upload session fragments", async () => {
   const data = bigData(6 * 1024 * 1024 + 7); // > 4MiB limit, 2 fragments
   const received: { range: string; body: Uint8Array }[] = [];
-  const fetchFn = (async (url: string, init: RequestInit = {}) => {
+  const httpFn: HttpFn = async (req) => {
+    const url = req.url;
+    const headers = req.headers ?? {};
+    const body = req.body;
     const json = (obj: unknown, status = 200) =>
-      new Response(JSON.stringify(obj), { status });
+      makeHttpResponse(status, {}, textBody(JSON.stringify(obj)));
     if (url.includes("login.microsoftonline.com")) {
       return json({ access_token: "fake", expires_in: 3600 });
     }
     if (url.endsWith(":/createUploadSession")) {
-      assert.match(String(init.body), /conflictBehavior/);
+      assert.match(String(body), /conflictBehavior/);
       return json({ uploadUrl: "https://upload.example/od-session" });
     }
     if (url === "https://upload.example/od-session") {
       // Session URL is pre-authenticated: no Authorization header.
-      assert.equal(
-        (init.headers as Record<string, string>)["Authorization"],
-        undefined,
-      );
-      const range = (init.headers as Record<string, string>)["Content-Range"];
-      received.push({ range, body: init.body as Uint8Array });
+      assert.equal(headers["Authorization"], undefined);
+      const range = headers["Content-Range"];
+      received.push({ range, body: new Uint8Array(body as ArrayBuffer) });
       const end = Number(range.match(/bytes \d+-(\d+)\//)![1]);
       if (end + 1 < data.length) {
         return json({ nextExpectedRanges: [`${end + 1}-`] }, 202);
       }
       return json({ id: "od-big-1" }, 201);
     }
-    return new Response("unhandled " + url, { status: 500 });
-  }) as typeof fetch;
+    return makeHttpResponse(500, {}, textBody("unhandled " + url));
+  };
   const od = new OneDriveRemoteStore(
     { clientId: "cid", clientSecret: "sec", refreshToken: "rt", tenant: "common" },
-    fetchFn,
+    httpFn,
   );
   const id = await od.upload("images/big.png", data);
   assert.equal(id, "od-big-1");

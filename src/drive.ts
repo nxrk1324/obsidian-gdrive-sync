@@ -3,6 +3,15 @@
 // nothing secret is hard-coded here.
 import type { Manifest } from "./engine";
 import { flattenPath, MANIFEST_NAME, type RemoteFileMeta, type StorageProvider } from "./provider";
+import {
+  bytesBody,
+  formBody,
+  isOkStatus,
+  parseJson,
+  type HttpFn,
+  type HttpRequest,
+  type HttpResponse,
+} from "./http";
 
 export interface DriveCredentials {
   clientId: string;
@@ -27,38 +36,43 @@ export class DriveRemoteStore implements StorageProvider {
 
   constructor(
     private creds: DriveCredentials,
+    private httpFn: HttpFn,
     private onFolderCreated?: (folderId: string) => Promise<void>,
-    private fetchFn: typeof fetch = (...args) => fetch(...args),
   ) {}
 
   private async token(): Promise<string> {
     if (this.accessToken && Date.now() < this.tokenExpiry) return this.accessToken;
-    const res = await this.fetchFn("https://oauth2.googleapis.com/token", {
+    const res = await this.httpFn({
+      url: "https://oauth2.googleapis.com/token",
       method: "POST",
       headers: { "Content-Type": "application/x-www-form-urlencoded" },
-      body: new URLSearchParams({
+      body: formBody({
         client_id: this.creds.clientId,
         client_secret: this.creds.clientSecret,
         refresh_token: this.creds.refreshToken,
         grant_type: "refresh_token",
       }),
     });
-    if (!res.ok) throw new Error(`token refresh failed: ${res.status}`);
-    const json = (await res.json()) as { access_token: string; expires_in: number };
+    if (!isOkStatus(res.status)) throw new Error(`token refresh failed: ${res.status}`);
+    const json = res.json<{ access_token: string; expires_in: number }>();
     this.accessToken = json.access_token;
     this.tokenExpiry = Date.now() + (json.expires_in - 60) * 1000;
     return this.accessToken;
   }
 
-  private async api(path: string, init: RequestInit = {}): Promise<Response> {
-    const res = await this.fetchFn(`https://www.googleapis.com/${path}`, {
+  private async api(
+    path: string,
+    init: Omit<HttpRequest, "url"> = {},
+  ): Promise<HttpResponse> {
+    const res = await this.httpFn({
+      url: `https://www.googleapis.com/${path}`,
       ...init,
       headers: {
         Authorization: `Bearer ${await this.token()}`,
         ...(init.headers ?? {}),
       },
     });
-    if (!res.ok) throw new Error(`Drive API ${path}: ${res.status}`);
+    if (!isOkStatus(res.status)) throw new Error(`Drive API ${path}: ${res.status}`);
     return res;
   }
 
@@ -72,7 +86,7 @@ export class DriveRemoteStore implements StorageProvider {
         mimeType: "application/vnd.google-apps.folder",
       }),
     });
-    const json = (await res.json()) as { id: string };
+    const json = res.json<{ id: string }>();
     this.creds.folderId = json.id;
     await this.onFolderCreated?.(json.id);
     return json.id;
@@ -84,7 +98,7 @@ export class DriveRemoteStore implements StorageProvider {
       `'${folderId}' in parents and name='${MANIFEST_NAME}' and trashed=false`,
     );
     const res = await this.api(`drive/v3/files?q=${q}&fields=files(id)`);
-    const json = (await res.json()) as { files: { id: string }[] };
+    const json = res.json<{ files: { id: string }[] }>();
     return json.files[0]?.id ?? null;
   }
 
@@ -92,7 +106,7 @@ export class DriveRemoteStore implements StorageProvider {
     const id = await this.findManifestId();
     if (!id) return null;
     const data = await this.download(id);
-    return JSON.parse(new TextDecoder().decode(data)) as Manifest;
+    return parseJson<Manifest>(new TextDecoder().decode(data));
   }
 
   async putManifest(m: Manifest): Promise<void> {
@@ -130,9 +144,9 @@ export class DriveRemoteStore implements StorageProvider {
     const res = await this.api(url, {
       method: existingId ? "PATCH" : "POST",
       headers: { "Content-Type": `multipart/related; boundary=${boundary}` },
-      body: body as BodyInit,
+      body: bytesBody(body),
     });
-    const json = (await res.json()) as { id: string };
+    const json = res.json<{ id: string }>();
     return json.id;
   }
 
@@ -158,21 +172,22 @@ export class DriveRemoteStore implements StorageProvider {
       },
       body: JSON.stringify(metadata),
     });
-    const sessionUri = start.headers.get("Location");
+    const sessionUri = start.header("Location");
     if (!sessionUri) throw new Error("Drive resumable upload: no session URI");
     let offset = 0;
     while (offset < data.length) {
       const end = Math.min(offset + RESUMABLE_CHUNK, data.length);
-      let res: Response | null = null;
+      let res: HttpResponse | null = null;
       for (let attempt = 1; attempt <= 3; attempt++) {
         try {
-          res = await this.fetchFn(sessionUri, {
+          res = await this.httpFn({
+            url: sessionUri,
             method: "PUT",
             headers: {
               "Content-Length": String(end - offset),
               "Content-Range": `bytes ${offset}-${end - 1}/${data.length}`,
             },
-            body: data.subarray(offset, end) as BodyInit,
+            body: bytesBody(data.subarray(offset, end)),
           });
         } catch (e) {
           if (attempt === 3) throw e;
@@ -182,12 +197,12 @@ export class DriveRemoteStore implements StorageProvider {
       }
       if (!res) throw new Error("Drive resumable upload: no response");
       if (res.status === 200 || res.status === 201) {
-        return ((await res.json()) as { id: string }).id;
+        return res.json<{ id: string }>().id;
       }
       if (res.status !== 308) {
         throw new Error(`Drive resumable upload: ${res.status}`);
       }
-      const range = res.headers.get("Range"); // e.g. "bytes=0-8388607"
+      const range = res.header("Range"); // e.g. "bytes=0-8388607"
       const received = range ? Number(range.split("-")[1]) : NaN;
       offset = Number.isFinite(received) ? received + 1 : end;
     }
@@ -207,7 +222,7 @@ export class DriveRemoteStore implements StorageProvider {
 
   async download(driveId: string): Promise<Uint8Array> {
     const res = await this.api(`drive/v3/files/${driveId}?alt=media`);
-    return new Uint8Array(await res.arrayBuffer());
+    return new Uint8Array(res.arrayBuffer);
   }
 
   async delete(driveId: string): Promise<void> {
@@ -220,9 +235,9 @@ export class DriveRemoteStore implements StorageProvider {
     const res = await this.api(
       `drive/v3/files?q=${q}&fields=files(id,name,size,modifiedTime)&pageSize=1000`,
     );
-    const json = (await res.json()) as {
+    const json = res.json<{
       files: { id: string; name: string; size?: string; modifiedTime?: string }[];
-    };
+    }>();
     return json.files.map((f) => ({
       id: f.id,
       name: f.name,
@@ -236,9 +251,9 @@ export class DriveRemoteStore implements StorageProvider {
       const res = await this.api(
         `drive/v3/files/${driveId}?fields=id,name,size,modifiedTime`,
       );
-      const f = (await res.json()) as {
+      const f = res.json<{
         id: string; name: string; size?: string; modifiedTime?: string;
-      };
+      }>();
       return {
         id: f.id,
         name: f.name,

@@ -7,6 +7,7 @@ import {
   SHARED_GOOGLE_CLIENT_SECRET,
 } from "../src/shared-client";
 import { requestGoogleDeviceCode, pollForRefreshToken } from "../src/deviceflow";
+import { bytesBody, makeHttpResponse, type HttpFn } from "../src/http";
 
 const SHARED = { clientId: "shared-cid", clientSecret: "shared-sec" };
 const NO_SHARED = { clientId: "", clientSecret: "" };
@@ -54,13 +55,17 @@ test("one-click sign-in flow sends the shared client_id/secret end to end", asyn
     { ok: true, json: { access_token: "at", refresh_token: "rt-shared" } },
   ];
   let i = 0;
-  const fetchFn = (async (url: string, init: RequestInit) => {
-    calls.push({ url: String(url), body: String(init.body) });
+  const httpFn: HttpFn = async (req) => {
+    calls.push({ url: req.url, body: String(req.body) });
     const r = responses[Math.min(i++, responses.length - 1)];
-    return { ok: r.ok, status: r.ok ? 200 : 400, json: async () => r.json };
-  }) as unknown as typeof fetch;
-  const code = await requestGoogleDeviceCode(creds.clientId, { fetchFn });
-  const rt = await pollForRefreshToken("google-drive", creds, code, { fetchFn, sleep: async () => {} });
+    return makeHttpResponse(
+      r.ok ? 200 : 400,
+      {},
+      bytesBody(new TextEncoder().encode(JSON.stringify(r.json))),
+    );
+  };
+  const code = await requestGoogleDeviceCode(creds.clientId, { httpFn });
+  const rt = await pollForRefreshToken("google-drive", creds, code, { httpFn, sleep: async () => {} });
   assert.equal(rt, "rt-shared");
   assert.match(calls[0].body, /client_id=shared-cid/);
   assert.match(decodeURIComponent(calls[0].body), /auth\/drive\.file/);

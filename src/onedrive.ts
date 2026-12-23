@@ -10,6 +10,15 @@ import {
   type RemoteFileMeta,
   type StorageProvider,
 } from "./provider";
+import {
+  bytesBody,
+  formBody,
+  isOkStatus,
+  parseJson,
+  type HttpFn,
+  type HttpRequest,
+  type HttpResponse,
+} from "./http";
 
 export interface OneDriveCredentials {
   clientId: string;
@@ -30,42 +39,45 @@ export class OneDriveRemoteStore implements StorageProvider {
 
   constructor(
     private creds: OneDriveCredentials,
-    private fetchFn: typeof fetch = (...args) => fetch(...args),
+    private httpFn: HttpFn,
   ) {}
 
   private async token(): Promise<string> {
     if (this.accessToken && Date.now() < this.tokenExpiry) return this.accessToken;
     const tenant = this.creds.tenant || "common";
-    const res = await this.fetchFn(
-      `https://login.microsoftonline.com/${tenant}/oauth2/v2.0/token`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/x-www-form-urlencoded" },
-        body: new URLSearchParams({
-          client_id: this.creds.clientId,
-          client_secret: this.creds.clientSecret,
-          refresh_token: this.creds.refreshToken,
-          grant_type: "refresh_token",
-          scope: "Files.ReadWrite.AppFolder offline_access",
-        }),
-      },
-    );
-    if (!res.ok) throw new Error(`OneDrive token refresh failed: ${res.status}`);
-    const json = (await res.json()) as { access_token: string; expires_in: number };
+    const res = await this.httpFn({
+      url: `https://login.microsoftonline.com/${tenant}/oauth2/v2.0/token`,
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: formBody({
+        client_id: this.creds.clientId,
+        client_secret: this.creds.clientSecret,
+        refresh_token: this.creds.refreshToken,
+        grant_type: "refresh_token",
+        scope: "Files.ReadWrite.AppFolder offline_access",
+      }),
+    });
+    if (!isOkStatus(res.status))
+      throw new Error(`OneDrive token refresh failed: ${res.status}`);
+    const json = res.json<{ access_token: string; expires_in: number }>();
     this.accessToken = json.access_token;
     this.tokenExpiry = Date.now() + (json.expires_in - 60) * 1000;
     return this.accessToken;
   }
 
-  private async api(path: string, init: RequestInit = {}): Promise<Response> {
-    const res = await this.fetchFn(`${GRAPH}${path}`, {
+  private async api(
+    path: string,
+    init: Omit<HttpRequest, "url"> = {},
+  ): Promise<HttpResponse> {
+    const res = await this.httpFn({
+      url: `${GRAPH}${path}`,
       ...init,
       headers: {
         Authorization: `Bearer ${await this.token()}`,
         ...(init.headers ?? {}),
       },
     });
-    if (!res.ok) throw new Error(`Graph API ${path}: ${res.status}`);
+    if (!isOkStatus(res.status)) throw new Error(`Graph API ${path}: ${res.status}`);
     return res;
   }
 
@@ -77,9 +89,9 @@ export class OneDriveRemoteStore implements StorageProvider {
     const res = await this.api(
       "/me/drive/special/approot/children?$select=id,name,size,lastModifiedDateTime&$top=1000",
     );
-    const json = (await res.json()) as {
+    const json = res.json<{
       value: { id: string; name: string; size?: number; lastModifiedDateTime?: string }[];
-    };
+    }>();
     return json.value.map((f) => ({
       id: f.id,
       name: f.name,
@@ -102,9 +114,9 @@ export class OneDriveRemoteStore implements StorageProvider {
     const res = await this.api(`${this.itemPath(name)}:/content`, {
       method: "PUT",
       headers: { "Content-Type": "application/octet-stream" },
-      body: data as BodyInit,
+      body: bytesBody(data),
     });
-    const json = (await res.json()) as { id: string };
+    const json = res.json<{ id: string }>();
     return json.id;
   }
 
@@ -120,21 +132,22 @@ export class OneDriveRemoteStore implements StorageProvider {
         item: { "@microsoft.graph.conflictBehavior": "replace" },
       }),
     });
-    const { uploadUrl } = (await start.json()) as { uploadUrl: string };
+    const { uploadUrl } = start.json<{ uploadUrl: string }>();
     if (!uploadUrl) throw new Error("OneDrive upload session: no uploadUrl");
     let offset = 0;
     while (offset < data.length) {
       const end = Math.min(offset + SESSION_FRAGMENT, data.length);
-      let res: Response | null = null;
+      let res: HttpResponse | null = null;
       for (let attempt = 1; attempt <= 3; attempt++) {
         try {
-          res = await this.fetchFn(uploadUrl, {
+          res = await this.httpFn({
+            url: uploadUrl,
             method: "PUT",
             headers: {
               "Content-Length": String(end - offset),
               "Content-Range": `bytes ${offset}-${end - 1}/${data.length}`,
             },
-            body: data.subarray(offset, end) as BodyInit,
+            body: bytesBody(data.subarray(offset, end)),
           });
         } catch (e) {
           if (attempt === 3) throw e;
@@ -144,14 +157,15 @@ export class OneDriveRemoteStore implements StorageProvider {
       }
       if (!res) throw new Error("OneDrive upload session: no response");
       if (res.status === 200 || res.status === 201) {
-        return ((await res.json()) as { id: string }).id;
+        return res.json<{ id: string }>().id;
       }
       if (res.status !== 202) {
         throw new Error(`OneDrive upload session: ${res.status}`);
       }
-      const json = (await res.json().catch(() => null)) as
-        | { nextExpectedRanges?: string[] }
-        | null;
+      let json: { nextExpectedRanges?: string[] } | null = null;
+      try {
+        json = res.json<{ nextExpectedRanges?: string[] }>();
+      } catch { /* empty 202 body */ }
       const next = json?.nextExpectedRanges?.[0]?.split("-")[0];
       offset = next ? Number(next) : end;
     }
@@ -160,7 +174,7 @@ export class OneDriveRemoteStore implements StorageProvider {
 
   async download(id: string): Promise<Uint8Array> {
     const res = await this.api(`/me/drive/items/${id}/content`);
-    return new Uint8Array(await res.arrayBuffer());
+    return new Uint8Array(res.arrayBuffer);
   }
 
   async delete(id: string): Promise<void> {
@@ -172,9 +186,9 @@ export class OneDriveRemoteStore implements StorageProvider {
       const res = await this.api(
         `/me/drive/items/${id}?$select=id,name,size,lastModifiedDateTime`,
       );
-      const f = (await res.json()) as {
+      const f = res.json<{
         id: string; name: string; size?: number; lastModifiedDateTime?: string;
-      };
+      }>();
       return { id: f.id, name: f.name, size: f.size, modifiedAt: f.lastModifiedDateTime };
     } catch {
       return null;
@@ -186,7 +200,7 @@ export class OneDriveRemoteStore implements StorageProvider {
     const m = files.find((f) => f.name === MANIFEST_NAME);
     if (!m) return null;
     const data = await this.download(m.id);
-    return JSON.parse(new TextDecoder().decode(data)) as Manifest;
+    return parseJson<Manifest>(new TextDecoder().decode(data));
   }
 
   async putManifest(m: Manifest): Promise<void> {
