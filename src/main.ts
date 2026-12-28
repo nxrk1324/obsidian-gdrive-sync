@@ -225,6 +225,8 @@ export default class GDriveSyncPlugin extends Plugin {
   private sharedSyncing = false;
   private sharedPollTimer: number | null = null;
   private statusBarEl: HTMLElement | null = null;
+  private pendingObserver: MutationObserver | null = null;
+  private markingPending = false;
   status: SyncStatus = { ...initialStatus };
   /** Targets whose first-sync prompt was cancelled this session. */
   private firstSyncDeclined = new Set<string>();
@@ -290,7 +292,7 @@ export default class GDriveSyncPlugin extends Plugin {
     this.addCommand({ id: "shared-create", name: "共用：建立並邀請", callback: () => void this.sharedCreate() });
     this.addCommand({ id: "shared-join", name: "共用：貼配對碼加入", callback: () => void this.sharedJoin() });
     this.addCommand({ id: "shared-sync", name: "共用：立即同步", callback: () => void this.sharedSync(true) });
-    this.addCommand({ id: "shared-apply-pending", name: "共用：套用待確認差異（刪除／衝突）", callback: () => void this.applyPendingDiffs() });
+    this.addCommand({ id: "shared-apply-pending", name: "共用：套用待確認差異", callback: () => void this.applyPendingDiffs() });
     this.addRibbonIcon("refresh-cw", "OD Sync", () =>
       void this.runSync("full", true),
     );
@@ -325,6 +327,21 @@ export default class GDriveSyncPlugin extends Plugin {
       scheduleAutoPush();
     }));
 
+    this.registerEvent(this.app.workspace.on("active-leaf-change", () => this.refreshPendingMarks()));
+    this.registerEvent(this.app.workspace.on("file-open", () => this.refreshPendingMarks()));
+    this.app.workspace.onLayoutReady(() => {
+      this.refreshPendingMarks();
+      const nav = document.querySelector(".nav-files-container");
+      if (nav) {
+        this.pendingObserver = new MutationObserver((muts) => {
+          if (this.markingPending) return;
+          const relevant = muts.some((m) => ![...Array.from(m.addedNodes), ...Array.from(m.removedNodes)].every(
+            (n) => n instanceof HTMLElement && n.classList.contains("od-pending-badge")));
+          if (relevant) this.refreshPendingMarks();
+        });
+        this.pendingObserver.observe(nav, { childList: true, subtree: true });
+      }
+    });
     this.restartPolling();
     if (this.sharedGroups().length) {
       const minutes = Math.min(30, Math.max(1, this.settings.pollMinutes));
@@ -341,6 +358,8 @@ export default class GDriveSyncPlugin extends Plugin {
   }
 
   onunload(): void {
+    this.pendingObserver?.disconnect();
+    document.querySelectorAll(".od-pending-badge,.od-pending-banner").forEach((e) => e.remove());
     this.autoPush.cancel();
     this.sharedAuto.cancel();
     if (this.sharedPollTimer !== null) window.clearInterval(this.sharedPollTimer);
@@ -463,7 +482,7 @@ export default class GDriveSyncPlugin extends Plugin {
 
   private googleDrive(): DriveRemoteStore | null {
     const tg = this.settings.targets.find((x) => x.provider === "google-drive" && x.refreshToken);
-    if (!tg) { new Notice("OD Sync：請先登入 Google（共用模式重用已存 token，不需再次登入）"); return null; }
+    if (!tg) { new Notice("OD Sync：請先登入 Google"); return null; }
     return new DriveRemoteStore({ ...tg, ...resolveGoogleCredentials(tg) }, obsidianHttp);
   }
   private ownEmail(): string {
@@ -577,7 +596,7 @@ export default class GDriveSyncPlugin extends Plugin {
     const drive = this.googleDrive(); if (!drive) return;
     let sh = existing;
     if (!sh) {
-      const name = await new PromptModal(this.app, "共用群組名稱（例：工作、家人）", "群組名稱").ask();
+      const name = await new PromptModal(this.app, "共用群組名稱", "群組名稱").ask();
       if (!name?.trim()) return;
       const folder = name.trim().replace(/[\\/:*?"<>|]/g, "-");
       const email = await new PromptModal(this.app, "邀請成員 Gmail", "對方 Gmail").ask();
@@ -596,8 +615,8 @@ export default class GDriveSyncPlugin extends Plugin {
     }
     await this.saveData(this.settings);
     const code = this.pairingCodeFor(sh);
-    await new PromptModal(this.app, "邀請碼（傳給對方貼上加入）", code, code).ask();
-    new Notice("OD Sync 共用：已建立並分享。對方加入後，記得用授權頁勾選對方同步檔一次。");
+    await new PromptModal(this.app, "邀請碼", code, code).ask();
+    new Notice("OD Sync 共用：已建立");
   }
   async sharedJoin(): Promise<void> {
     const drive = this.googleDrive(); if (!drive) return;
@@ -620,20 +639,20 @@ export default class GDriveSyncPlugin extends Plugin {
     await this.saveData(this.settings);
     const expect = encodeURIComponent(this.ownEmail());
     window.open(`https://odsync.cnrstudio.cc/picker.html?expect=${expect}&q=od-sync-actor-${pairing.groupId}`);
-    new Notice(`OD Sync 共用「${sh.name}」：請在授權頁確認登入 email 正確，勾選對方同步檔一次。你的邀請碼也請回傳對方勾選。`);
-    await new PromptModal(this.app, "你的邀請碼（回傳對方）", this.pairingCodeFor(sh), this.pairingCodeFor(sh)).ask();
+    new Notice(`OD Sync 共用「${sh.name}」：請在授權頁勾選對方同步檔`);
+    await new PromptModal(this.app, "你的邀請碼", this.pairingCodeFor(sh), this.pairingCodeFor(sh)).ask();
   }
   async sharedSync(manual = false): Promise<void> {
     if (this.sharedSyncing) return;
     const drive = this.googleDrive(); if (!drive) return;
     const groups = this.sharedGroups();
-    if (!groups.length) { if (manual) new Notice("OD Sync 共用：尚未建立或加入共用群組"); return; }
+    if (!groups.length) { if (manual) new Notice("OD Sync 共用：尚未加入群組"); return; }
     this.sharedSyncing = true;
     try {
       let applied = 0;
       for (const sh of groups) applied += await this.sharedSyncInner(drive, sh);
-      if (manual) new Notice(`OD Sync 共用同步完成：${groups.length} 個群組，套用 ${applied} 項（含附件，單檔上限 10MB）`);
-    } finally { this.sharedSyncing = false; this.refreshStatusBar(); }
+      if (manual) new Notice(`OD Sync 共用同步完成：${groups.length} 個群組，套用 ${applied} 項`);
+    } finally { this.sharedSyncing = false; this.refreshStatusBar(); this.refreshPendingMarks(); }
   }
   private async sharedSyncInner(drive: DriveRemoteStore, sh: SharedState): Promise<number> {
     const store = new VaultLocalStore(this.app, this.manifest.id);
@@ -645,7 +664,7 @@ export default class GDriveSyncPlugin extends Plugin {
       try {
         snap = parseSnapshot(new TextDecoder().decode(await drive.download(m.actorFileId)));
       } catch (e) {
-        new Notice(`OD Sync 共用「${sh.name ?? ""}」：讀不到 ${m.email} 同步檔（可能未在授權頁勾選），請重新授權。${String(e)}`);
+        new Notice(`OD Sync 共用「${sh.name ?? ""}」：讀不到 ${m.email} 同步檔，請重新授權。${String(e)}`);
         continue;
       }
       if (snap.groupId !== sh.groupId) continue;
@@ -677,7 +696,7 @@ export default class GDriveSyncPlugin extends Plugin {
       }
       sh.lastDiff = { at: Date.now(), ...diff };
       if (newPending) {
-        new Notice(`OD Sync 共用「${sh.name ?? ""}」差異標記：新增 ${diff.added.length}、修改 ${diff.modified.length} 已自動套用；刪除 ${diff.deleted.length}、衝突 ${diff.conflict.length} 待你在設定頁最上方「待確認」區按套用，未自動刪除或覆蓋`, 15000);
+        new Notice(`OD Sync 共用「${sh.name ?? ""}」新增 ${diff.added.length}・修改 ${diff.modified.length}・待確認刪除 ${diff.deleted.length}・衝突 ${diff.conflict.length}`, 15000);
       }
       sh.localTombstones = [...new Set([...(sh.localTombstones ?? []), ...snap.tombstones])];
       sh.applied[m.actorFileId] = snap.files;
@@ -699,6 +718,54 @@ export default class GDriveSyncPlugin extends Plugin {
     await this.pushOwnActor(drive, sh);
     await this.saveData(this.settings);
     return applied;
+  }
+
+
+  /** Mark pending delete/conflict directly on the note: file-list badge
+   *  beside the filename + banner at top of the open note. */
+  refreshPendingMarks(): void {
+    if (this.markingPending) return;
+    this.markingPending = true;
+    try {
+      const byPath = new Map<string, PendingDiff[]>();
+      for (const sh of this.sharedGroups()) {
+        const prefix = sh.folder ? sh.folder + "/" : "";
+        for (const item of sh.pending ?? []) {
+          const full = prefix + item.path;
+          byPath.set(full, [...(byPath.get(full) ?? []), item]);
+        }
+      }
+      document.querySelectorAll(".od-pending-badge").forEach((e) => e.remove());
+      document.querySelectorAll<HTMLElement>(".nav-file-title").forEach((el) => {
+        const path = el.getAttribute("data-path") ?? "";
+        const items = byPath.get(path);
+        el.classList.toggle("od-pending-file", Boolean(items));
+        if (!items) return;
+        const label = items.some((x) => x.op === "conflict-copy") ? "⚠衝突" : "⚠待刪除";
+        const badge = el.createSpan({ cls: "od-pending-badge", text: label });
+        badge.setAttr("title", `開啟筆記確認`);
+      });
+      document.querySelectorAll(".od-pending-banner").forEach((e) => e.remove());
+      this.app.workspace.iterateAllLeaves((leaf) => {
+        const view = leaf.view as unknown as { file?: { path: string }; contentEl?: HTMLElement };
+        const path = view.file?.path;
+        if (!path || !view.contentEl) return;
+        const items = byPath.get(path);
+        if (!items?.length) return;
+        const banner = view.contentEl.createDiv({ cls: "od-pending-banner" });
+        view.contentEl.prepend(banner);
+        for (const item of items) {
+          const row = banner.createDiv({ cls: "od-pending-banner-row" });
+          row.createSpan({ text: item.op === "conflict-copy"
+            ? `⚠ 衝突：${item.memberEmail}`
+            : `⚠ 待確認刪除：${item.memberEmail}` });
+          const apply = row.createEl("button", { text: "套用", cls: "mod-cta" });
+          apply.onClickEvent(() => void this.applyPendingDiffs(item));
+          const skip = row.createEl("button", { text: "略過" });
+          skip.onClickEvent(() => void this.dismissPendingDiff(item));
+        }
+      });
+    } finally { this.markingPending = false; }
   }
 
   async applyPendingDiffs(only?: PendingDiff): Promise<void> {
@@ -725,6 +792,7 @@ export default class GDriveSyncPlugin extends Plugin {
       }
     }
     await this.saveData(this.settings);
+    this.refreshPendingMarks();
     new Notice(`OD Sync 共用：已套用 ${done} 項待確認差異`);
     if (done) void this.sharedSync(false);
   }
@@ -737,7 +805,8 @@ export default class GDriveSyncPlugin extends Plugin {
       sh.dismissedDiffs = [...new Set([...(sh.dismissedDiffs ?? []), key])];
     }
     await this.saveData(this.settings);
-    new Notice(`OD Sync 共用：已略過 ${item.path}，不再標記`);
+    this.refreshPendingMarks();
+    new Notice(`OD Sync 共用：已略過 ${item.path}`);
   }
 
   /** Apply a conflict resolution choice, then sync so it propagates. */
@@ -1209,39 +1278,39 @@ class SettingTab extends PluginSettingTab {
       this.lastSharedRefresh = Date.now();
       void plugin.sharedSync(false).then(() => this.rerender());
     }
-    new Setting(containerEl).setName("共用群組（跨帳號共用同一份筆記）").setHeading();
+    new Setting(containerEl).setName("共用群組").setHeading();
     const groups = plugin.sharedGroups();
     if (!groups.length) {
       new Setting(containerEl)
         .setName("尚未加入任何共用群組")
-        .setDesc("建立群組邀請家人朋友，或貼上對方給的邀請碼加入。每個群組對應 vault 裡一個同名資料夾，互不干擾。");
+        .setDesc("建立群組邀請，或貼邀請碼加入");
     }
     for (const sh of groups) {
       const card = containerEl.createDiv({ cls: "cnr-od-sync-card" });
       new Setting(card).setName(`群組：${sh.name ?? "共用"}`).setHeading();
       if ((sh.pending ?? []).length) {
         new Setting(card)
-          .setName(`⚠ 待確認刪除／衝突：${(sh.pending ?? []).length} 項（對方已刪除或衝突，確認前你的檔案保留）`)
+          .setName(`⚠ 待確認刪除／衝突：${(sh.pending ?? []).length} 項`)
           .setDesc((sh.pending ?? []).map((x) => `${x.op === "conflict-copy" ? "衝突" : "刪除"}：${x.path}`).join("；"))
           .addButton((b) => b.setButtonText("全部套用").setCta().onClick(async () => { await plugin.applyPendingDiffs(); this.display(); }));
         for (const item of sh.pending ?? []) {
           const label = item.op === "conflict-copy" ? "衝突" : "刪除";
           new Setting(card)
             .setName(`待確認${label}：${item.path}`)
-            .setDesc(`來自 ${item.memberEmail}。按套用才會${label === "刪除" ? "刪除你這邊的檔案" : "存衝突副本"}，略過則保留且不再提醒。`)
+            .setDesc(`來自 ${item.memberEmail}`)
             .addButton((b) => b.setButtonText("套用").setCta().onClick(async () => { await plugin.applyPendingDiffs(item); this.display(); }))
             .addButton((b) => b.setButtonText("略過").onClick(async () => { await plugin.dismissPendingDiff(item); this.display(); }));
         }
       }
       new Setting(card)
         .setName("同步資料夾")
-        .setDesc(sh.folder ? `vault 裡的「${sh.folder}」資料夾` : "整個 vault（舊版群組）");
+        .setDesc(sh.folder || "整個 vault");
       new Setting(card)
         .setName("成員")
         .setDesc(sh.members.length ? sh.members.map((m) => m.email).join("、") : "尚無成員加入");
       new Setting(card)
         .setName("邀請碼")
-        .setDesc("傳給對方，在他的 OD Sync 設定貼上加入")
+        .setDesc("傳給對方貼上加入")
         .addButton((b) => b.setButtonText("複製邀請碼").onClick(async () => {
           await navigator.clipboard.writeText(plugin.pairingCodeFor(sh)).catch(() => {});
           new Notice("OD Sync：邀請碼已複製");
@@ -1251,7 +1320,7 @@ class SettingTab extends PluginSettingTab {
         const d = sh.lastDiff;
         new Setting(card)
           .setName("最近差異標記")
-          .setDesc(`新增 ${d.added.length}（${d.added.join("、") || "無"}）・修改 ${d.modified.length}（${d.modified.join("、") || "無"}）・刪除 ${d.deleted.length}（${d.deleted.join("、") || "無"}）・衝突 ${d.conflict.length}（${d.conflict.join("、") || "無"}）。新增與安全修改自動套用，刪除與衝突需確認。`);
+          .setDesc(`新增 ${d.added.length}・修改 ${d.modified.length}・刪除 ${d.deleted.length}・衝突 ${d.conflict.length}`);
       }
     }
     new Setting(containerEl)
@@ -1395,7 +1464,7 @@ class SettingTab extends PluginSettingTab {
         const zh = this.plugin.lang === "zh-TW";
         new Setting(card)
           .setName(zh ? "Drive 資料夾名稱" : "Drive folder name")
-          .setDesc(zh ? "folder ID 為空時首次同步自動建立。" : "Created on first sync if folder ID is empty.")
+          .setDesc(zh ? "留空自動建立" : "Auto-created if empty")
           .addText((tx) =>
             tx.setValue(target.folderName).onChange(async (v) => {
               target.folderName = v.trim();
@@ -1404,7 +1473,7 @@ class SettingTab extends PluginSettingTab {
           );
         new Setting(card)
           .setName("Drive folder ID")
-          .setDesc(zh ? "留空自動建立；首次同步後自動填入。" : "Leave empty to auto-create; filled in after first sync.")
+          .setDesc(zh ? "留空自動填入" : "Leave empty to auto-fill")
           .addText((tx) =>
             tx.setValue(target.folderId).onChange(async (v) => {
               target.folderId = v.trim();
