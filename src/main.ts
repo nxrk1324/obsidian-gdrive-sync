@@ -245,7 +245,8 @@ export default class GDriveSyncPlugin extends Plugin {
 
   refreshStatusBar(): void {
     if (!this.statusBarEl) return;
-    this.statusBarEl.setText(statusBarText(this.status, this.t));
+    const pending = this.sharedGroups().reduce((n, g) => n + (g.pending ?? []).length, 0);
+    this.statusBarEl.setText(statusBarText(this.status, this.t) + (pending ? ` ⚠待確認 ${pending}` : ""));
     this.statusBarEl.setAttr("title", this.t("statusTitle"));
   }
 
@@ -314,6 +315,9 @@ export default class GDriveSyncPlugin extends Plugin {
       // syncing in between pushes the file back and it resurrects here.
       this.recordSharedPath(file.path, true);
       scheduleAutoPush();
+      // Deletes propagate promptly (2s), not after the edit debounce,
+      // so the peer sees the pending-delete marking right away.
+      if (this.sharedGroups().length) window.setTimeout(() => void this.sharedSync(false), 2000);
     }));
     this.registerEvent(this.app.vault.on("rename", (file, oldPath) => {
       this.recordSharedPath(oldPath, true);
@@ -629,7 +633,7 @@ export default class GDriveSyncPlugin extends Plugin {
       let applied = 0;
       for (const sh of groups) applied += await this.sharedSyncInner(drive, sh);
       if (manual) new Notice(`OD Sync 共用同步完成：${groups.length} 個群組，套用 ${applied} 項（含附件，單檔上限 10MB）`);
-    } finally { this.sharedSyncing = false; }
+    } finally { this.sharedSyncing = false; this.refreshStatusBar(); }
   }
   private async sharedSyncInner(drive: DriveRemoteStore, sh: SharedState): Promise<number> {
     const store = new VaultLocalStore(this.app, this.manifest.id);
@@ -673,7 +677,7 @@ export default class GDriveSyncPlugin extends Plugin {
       }
       sh.lastDiff = { at: Date.now(), ...diff };
       if (newPending) {
-        new Notice(`OD Sync 共用「${sh.name ?? ""}」差異標記：新增 ${diff.added.length}、修改 ${diff.modified.length} 已自動套用；刪除 ${diff.deleted.length}、衝突 ${diff.conflict.length} 待你在設定頁確認，未自動刪除或覆蓋`);
+        new Notice(`OD Sync 共用「${sh.name ?? ""}」差異標記：新增 ${diff.added.length}、修改 ${diff.modified.length} 已自動套用；刪除 ${diff.deleted.length}、衝突 ${diff.conflict.length} 待你在設定頁最上方「待確認」區按套用，未自動刪除或覆蓋`, 15000);
       }
       sh.localTombstones = [...new Set([...(sh.localTombstones ?? []), ...snap.tombstones])];
       sh.applied[m.actorFileId] = snap.files;
@@ -1196,8 +1200,15 @@ class SettingTab extends PluginSettingTab {
       );
   }
 
+  private lastSharedRefresh = 0;
   private renderShared(containerEl: HTMLElement): void {
     const plugin = this.plugin;
+    // Opening settings pulls latest shared diffs first, so a peer's
+    // deletion marking is visible immediately instead of after polling.
+    if (plugin.sharedGroups().length && Date.now() - this.lastSharedRefresh > 30000) {
+      this.lastSharedRefresh = Date.now();
+      void plugin.sharedSync(false).then(() => this.rerender());
+    }
     new Setting(containerEl).setName("共用群組（跨帳號共用同一份筆記）").setHeading();
     const groups = plugin.sharedGroups();
     if (!groups.length) {
@@ -1208,6 +1219,20 @@ class SettingTab extends PluginSettingTab {
     for (const sh of groups) {
       const card = containerEl.createDiv({ cls: "cnr-od-sync-card" });
       new Setting(card).setName(`群組：${sh.name ?? "共用"}`).setHeading();
+      if ((sh.pending ?? []).length) {
+        new Setting(card)
+          .setName(`⚠ 待確認刪除／衝突：${(sh.pending ?? []).length} 項（對方已刪除或衝突，確認前你的檔案保留）`)
+          .setDesc((sh.pending ?? []).map((x) => `${x.op === "conflict-copy" ? "衝突" : "刪除"}：${x.path}`).join("；"))
+          .addButton((b) => b.setButtonText("全部套用").setCta().onClick(async () => { await plugin.applyPendingDiffs(); this.display(); }));
+        for (const item of sh.pending ?? []) {
+          const label = item.op === "conflict-copy" ? "衝突" : "刪除";
+          new Setting(card)
+            .setName(`待確認${label}：${item.path}`)
+            .setDesc(`來自 ${item.memberEmail}。按套用才會${label === "刪除" ? "刪除你這邊的檔案" : "存衝突副本"}，略過則保留且不再提醒。`)
+            .addButton((b) => b.setButtonText("套用").setCta().onClick(async () => { await plugin.applyPendingDiffs(item); this.display(); }))
+            .addButton((b) => b.setButtonText("略過").onClick(async () => { await plugin.dismissPendingDiff(item); this.display(); }));
+        }
+      }
       new Setting(card)
         .setName("同步資料夾")
         .setDesc(sh.folder ? `vault 裡的「${sh.folder}」資料夾` : "整個 vault（舊版群組）");
@@ -1227,19 +1252,6 @@ class SettingTab extends PluginSettingTab {
         new Setting(card)
           .setName("最近差異標記")
           .setDesc(`新增 ${d.added.length}（${d.added.join("、") || "無"}）・修改 ${d.modified.length}（${d.modified.join("、") || "無"}）・刪除 ${d.deleted.length}（${d.deleted.join("、") || "無"}）・衝突 ${d.conflict.length}（${d.conflict.join("、") || "無"}）。新增與安全修改自動套用，刪除與衝突需確認。`);
-      }
-      for (const item of sh.pending ?? []) {
-        const label = item.op === "conflict-copy" ? "衝突" : "刪除";
-        new Setting(card)
-          .setName(`待確認${label}：${item.path}`)
-          .setDesc(`來自 ${item.memberEmail}。確認前不會刪除或覆蓋你的檔案。`)
-          .addButton((b) => b.setButtonText("套用").setCta().onClick(async () => { await plugin.applyPendingDiffs(item); this.display(); }))
-          .addButton((b) => b.setButtonText("略過").onClick(async () => { await plugin.dismissPendingDiff(item); this.display(); }));
-      }
-      if ((sh.pending ?? []).length > 1) {
-        new Setting(card)
-          .setName(`待確認差異共 ${(sh.pending ?? []).length} 項`)
-          .addButton((b) => b.setButtonText("全部套用").onClick(async () => { await plugin.applyPendingDiffs(); this.display(); }));
       }
     }
     new Setting(containerEl)
