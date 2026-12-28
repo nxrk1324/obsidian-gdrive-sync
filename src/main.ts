@@ -8,6 +8,7 @@ import {
   getLanguage,
   requestUrl,
   requireApiVersion,
+  setIcon,
   type SettingDefinitionItem,
 } from "obsidian";
 import { bytesBody, makeHttpResponse, type HttpFn } from "./http";
@@ -336,7 +337,7 @@ export default class GDriveSyncPlugin extends Plugin {
         this.pendingObserver = new MutationObserver((muts) => {
           if (this.markingPending) return;
           const relevant = muts.some((m) => ![...Array.from(m.addedNodes), ...Array.from(m.removedNodes)].every(
-            (n) => n instanceof HTMLElement && n.classList.contains("od-pending-badge")));
+            (n) => n instanceof Element && (n.classList.contains("od-pending-badge") || n.closest(".od-pending-badge") || n.querySelector?.(".od-pending-badge"))));
           if (relevant) this.refreshPendingMarks();
         });
         this.pendingObserver.observe(nav, { childList: true, subtree: true });
@@ -721,7 +722,7 @@ export default class GDriveSyncPlugin extends Plugin {
   }
 
 
-  /** Mark pending delete/conflict directly on the note: file-list badge
+  /** Mark pending delete/conflict directly on the note: left icon in file list
    *  beside the filename + banner at top of the open note. */
   refreshPendingMarks(): void {
     if (this.markingPending) return;
@@ -741,9 +742,13 @@ export default class GDriveSyncPlugin extends Plugin {
         const items = byPath.get(path);
         el.classList.toggle("od-pending-file", Boolean(items));
         if (!items) return;
-        const label = items.some((x) => x.op === "conflict-copy") ? "⚠衝突" : "⚠待刪除";
-        const badge = el.createSpan({ cls: "od-pending-badge", text: label });
-        badge.setAttr("title", `開啟筆記確認`);
+        const conflict = items.some((x) => x.op === "conflict-copy");
+        const badge = el.createSpan({ cls: "od-pending-badge" });
+        el.prepend(badge);
+        setIcon(badge, conflict ? "cloud-off" : "trash-2");
+        badge.setAttr("title", conflict
+          ? "不同步：衝突待確認，開啟筆記處理"
+          : "待刪除：對方已刪除，開啟筆記確認");
       });
       document.querySelectorAll(".od-pending-banner").forEach((e) => e.remove());
       this.app.workspace.iterateAllLeaves((leaf) => {
