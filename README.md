@@ -96,6 +96,51 @@ A plugin instance lives inside one vault. For multiple vaults, install the
 plugin in each, give each its own sync target, and keep cloud folders
 separate. Accounts may be shared or different per vault.
 
+## 使用教學
+
+圖文版：[docs/使用說明.md](docs/使用說明.md)。外掛設定頁最上方也有「使用教學」入口，命令面板搜尋「使用教學」可開啟步驟視窗。
+
+### 1. 登入
+
+設定 → OD Sync → Sign in。小視窗顯示代碼（已自動複製），按「開啟授權頁」貼上代碼，選自己的 Google 帳號按允許。每台裝置做一次，之後不用再登入。
+
+### 2. 個人同步
+
+登入後自動同步：開啟拉取、編輯後約 10 秒推送、定時輪詢。手動指令（Ctrl+P）：立即拉取／立即推送／立即同步。第一次同步會先顯示兩邊檔案數量，確認後才開始，不會清掉原有筆記。
+
+### 3. 建立共用群組
+
+不同帳號共用同一份筆記。每個群組 = vault 裡一個同名資料夾，群組 A（工作）和群組 B（家人）互不干擾。
+
+邀請的人：設定 → OD Sync → 共用群組 → 建立並邀請 → 輸入群組名稱 → 輸入對方 Gmail。
+
+![邀請成員](docs/guide/invite.png)
+
+建立後顯示邀請碼，已自動複製，傳給對方。
+
+![邀請碼](docs/guide/invite-code.png)
+
+### 4. 對方加入
+
+對方：設定 → OD Sync → 共用群組 → 貼邀請碼加入。授權頁確認顯示自己的 email，勾選同步檔按允許。對方回傳他的邀請碼，你也貼上加入並勾選一次。之後不用再勾。
+
+邀請碼被外人拿到也進不來：同步檔只分享給被邀請的 email，兩道都要對。
+
+### 5. 日常使用
+
+筆記和圖片放進群組同名資料夾，編輯後約 10 秒自動同步。附件單檔上限 10MB，超限通知跳過。
+
+### 6. 衝突與刪除
+
+兩邊同時改同一篇：不互相覆蓋，產生衝突副本保留兩份。
+
+對方刪了檔案：你的檔案先保留，左邊出現垃圾桶 icon，開啟筆記頂部有橫幅。按「套用」才刪除，「略過」保留。設定頁也能一次處理全部待確認項目。
+
+![待確認刪除](docs/guide/pending-delete.png)
+
+![設定頁待確認](docs/guide/settings-pending.png)
+
+
 ## Sync behaviour and conflict rules
 
 - Before pushing, the cloud manifest is checked: your version only

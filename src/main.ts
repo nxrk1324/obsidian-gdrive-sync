@@ -290,6 +290,7 @@ export default class GDriveSyncPlugin extends Plugin {
       name: this.t("syncNow"),
       callback: () => void this.runSync("full", true),
     });
+    this.addCommand({ id: "tutorial", name: "使用教學", callback: () => new TutorialModal(this.app).open() });
     this.addCommand({ id: "shared-create", name: "共用：建立並邀請", callback: () => void this.sharedCreate() });
     this.addCommand({ id: "shared-join", name: "共用：貼配對碼加入", callback: () => void this.sharedJoin() });
     this.addCommand({ id: "shared-sync", name: "共用：立即同步", callback: () => void this.sharedSync(true) });
@@ -850,6 +851,31 @@ class PromptModal extends Modal {
   onClose(): void { this.contentEl.empty(); }
 }
 
+const TUTORIAL_URL = "https://github.com/nxrk1324/obsidian-gdrive-sync/blob/main/docs/%E4%BD%BF%E7%94%A8%E8%AA%92%E6%98%8E.md";
+
+class TutorialModal extends Modal {
+  onOpen(): void {
+    this.titleEl.setText("使用教學");
+    const c = this.contentEl;
+    const steps: Array<[string, string]> = [
+      ["1. 登入", "設定 → OD Sync → Sign in。小視窗顯示代碼（已自動複製），按「開啟授權頁」貼上代碼，選自己的 Google 帳號按允許。每台裝置做一次。"],
+      ["2. 個人同步", "登入後自動同步：開啟拉取、編輯後約 10 秒推送、定時輪詢。手動指令（Ctrl+P）：立即拉取／立即推送／立即同步。"],
+      ["3. 建立共用群組", "設定 → OD Sync → 共用群組 → 建立並邀請 → 輸入群組名稱 → 輸入對方 Gmail。邀請碼自動複製，傳給對方。"],
+      ["4. 對方加入", "對方：共用群組 → 貼邀請碼加入。授權頁確認顯示自己的 email，勾選同步檔按允許。對方回傳他的邀請碼，你也貼上加入並勾選一次。之後不用再勾。"],
+      ["5. 日常使用", "筆記和圖片放進群組同名資料夾，自動同步。附件單檔上限 10MB。不同群組是不同資料夾，互不干擾。"],
+      ["6. 衝突與刪除", "兩邊同時改同一篇：產生衝突副本，兩份都保留。對方刪了檔案：你的先保留，左邊出現垃圾桶 icon，開啟筆記按「套用」才刪除、「略過」保留。"],
+    ];
+    for (const [title, body] of steps) {
+      c.createEl("h4", { text: title });
+      c.createEl("p", { text: body });
+    }
+    new Setting(c)
+      .addButton((b) => b.setButtonText("圖文說明").setCta().onClick(() => window.open(TUTORIAL_URL, "_blank")))
+      .addButton((b) => b.setButtonText("關閉").onClick(() => this.close()));
+  }
+  onClose(): void { this.contentEl.empty(); }
+}
+
 class SignInCodeModal extends Modal {
   private statusEl: HTMLElement | null = null;
   constructor(app: App, private plugin: GDriveSyncPlugin, private userCode: string, private verificationUrl: string) { super(app); }
@@ -1074,6 +1100,7 @@ class SettingTab extends PluginSettingTab {
     const { containerEl } = this;
     containerEl.empty();
     this.renderLanguage(containerEl);
+    this.renderTutorial(containerEl);
     this.renderTargets(containerEl);
     this.renderShared(containerEl);
     this.renderGeneral(containerEl);
@@ -1108,6 +1135,15 @@ class SettingTab extends PluginSettingTab {
             en: "English",
             "zh-TW": "繁體中文",
           },
+        },
+      },
+      {
+        name: "使用教學",
+        render: (setting) => {
+          setting.settingEl.addClass("cnr-od-sync-targets-row");
+          const host = setting.settingEl.createDiv({ cls: "cnr-od-sync-targets-host" });
+          this.renderTutorial(host);
+          return () => { host.remove(); setting.settingEl.removeClass("cnr-od-sync-targets-row"); };
         },
       },
       {
@@ -1364,6 +1400,13 @@ class SettingTab extends PluginSettingTab {
       .addButton((b) => b.setButtonText("建立並邀請").setCta().onClick(() => void plugin.sharedCreate()))
       .addButton((b) => b.setButtonText("貼邀請碼加入").onClick(() => void plugin.sharedJoin()))
       .addButton((b) => b.setButtonText("立即同步").onClick(() => void plugin.sharedSync(true)));
+  }
+
+  private renderTutorial(containerEl: HTMLElement): void {
+    new Setting(containerEl)
+      .setName("使用教學")
+      .addButton((b) => b.setButtonText("開啟教學").setCta().onClick(() => new TutorialModal(this.app).open()))
+      .addButton((b) => b.setButtonText("圖文說明").onClick(() => window.open(TUTORIAL_URL, "_blank")));
   }
 
   private renderTargets(containerEl: HTMLElement): void {
