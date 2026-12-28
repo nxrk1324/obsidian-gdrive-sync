@@ -168,7 +168,8 @@ class VaultLocalStore implements LocalStore {
   }
 
   async write(path: string, data: Uint8Array): Promise<void> {
-    const dir = path.slice(0, path.lastIndexOf("/"));
+    const slash = path.lastIndexOf("/");
+    const dir = slash > 0 ? path.slice(0, slash) : "";
     if (dir && !(await this.adapter.exists(dir))) await this.adapter.mkdir(dir);
     await this.adapter.writeBinary(path, bytesBody(data));
   }
