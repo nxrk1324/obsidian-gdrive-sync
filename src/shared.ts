@@ -139,6 +139,8 @@ export function conflictCopyPath(path: string, memberName: string): string {
 export interface PairingInfo {
   kind: "od-sync-pairing";
   groupId: string;
+  groupName?: string;
+  folder?: string;
   inviterEmail: string;
   inviterName: string;
   actorFileId: string;

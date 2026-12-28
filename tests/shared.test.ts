@@ -53,3 +53,11 @@ test("binary attachment writes and conflicts", () => {
   assert.equal(planApply({}, {"img.png":"WVo="}, remote)[0].op, "conflict-copy");
   assert.equal(planApply({}, {}, remote)[0].op, "write");
 });
+
+test("pairing carries group name and folder for multi-group separation", () => {
+  const code = encodePairing({ kind: "od-sync-pairing", groupId: "g-2", groupName: "家人", folder: "家人", inviterEmail: "a@x", inviterName: "A", actorFileId: "f2" });
+  const p = decodePairing(code);
+  assert.equal(p.groupName, "家人");
+  assert.equal(p.folder, "家人");
+  assert.equal(p.groupId, "g-2");
+});
