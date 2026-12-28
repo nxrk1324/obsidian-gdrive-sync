@@ -97,10 +97,19 @@ export function planApply(
   base: Record<string, string>,
   local: Record<string, string>,
   remote: ActorSnapshot,
+  localDeleted: string[] = [],
 ): ApplyAction[] {
   const actions: ApplyAction[] = [];
   for (const [path, content] of Object.entries(remote.files)) {
-    if (base[path] === content) continue;
+    if (base[path] === content) {
+      // Self-heal: remote unchanged but local copy missing (e.g. removed by
+      // personal-mode pull) -> restore, unless this member deleted it
+      // themselves (localDeleted), in which case deletion must stick.
+      if (local[path] === undefined && !localDeleted.includes(path)) {
+        actions.push({ op: "write", path, content });
+      }
+      continue;
+    }
     if (local[path] === content) continue;
     const ancestor = remote.bases?.[path] ?? base[path];
     if (local[path] === undefined || local[path] === ancestor) {
@@ -112,6 +121,7 @@ export function planApply(
   for (const [path, content] of Object.entries(remote.binaries ?? {})) {
     const b = remote.binaryBases?.[path];
     if (local[path] === content) continue;
+    if (local[path] === undefined && localDeleted.includes(path)) continue;
     if (local[path] === undefined || local[path] === b) {
       actions.push({ op: "write", path, content, binary: true });
     } else if (b !== undefined || local[path] !== undefined) {

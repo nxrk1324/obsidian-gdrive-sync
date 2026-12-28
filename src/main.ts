@@ -104,6 +104,8 @@ interface SharedState {
   appliedBinaries?: Record<string, Record<string, string>>;
   ownBinaries?: Record<string, string>;
   ownFiles: string[];
+  /** Paths this member deleted locally; never self-heal these back. */
+  localTombstones?: string[];
   /** path -> content as of last own push (ancestor for own edits) */
   ownContents?: Record<string, string>;
 }
@@ -272,9 +274,9 @@ export default class GDriveSyncPlugin extends Plugin {
       name: this.t("syncNow"),
       callback: () => void this.runSync("full", true),
     });
-    this.addCommand({ id: "shared-create", name: "OD Sync 共用：建立並邀請", callback: () => void this.sharedCreate() });
-    this.addCommand({ id: "shared-join", name: "OD Sync 共用：貼配對碼加入", callback: () => void this.sharedJoin() });
-    this.addCommand({ id: "shared-sync", name: "OD Sync 共用：立即同步", callback: () => void this.sharedSync(true) });
+    this.addCommand({ id: "shared-create", name: "共用：建立並邀請", callback: () => void this.sharedCreate() });
+    this.addCommand({ id: "shared-join", name: "共用：貼配對碼加入", callback: () => void this.sharedJoin() });
+    this.addCommand({ id: "shared-sync", name: "共用：立即同步", callback: () => void this.sharedSync(true) });
     this.addRibbonIcon("refresh-cw", "OD Sync", () =>
       void this.runSync("full", true),
     );
@@ -496,6 +498,8 @@ export default class GDriveSyncPlugin extends Plugin {
     const snap = makeSnapshot(sh.groupId, this.ownEmail(), this.settings.deviceName, sh.seq, files, tombstones, bases, binaries, binaryBases);
     await drive.updateStandalone(sh.ownActorFileId, new TextEncoder().encode(JSON.stringify(snap)));
     sh.ownFiles = [...Object.keys(files), ...Object.keys(binaries)];
+    sh.localTombstones = [...new Set([...(sh.localTombstones ?? []), ...tombstones])]
+      .filter((p) => !(p in files) && !(p in binaries));
     sh.ownContents = files;
     sh.ownBinaries = binaries;
     await this.saveData(this.settings);
@@ -577,7 +581,13 @@ export default class GDriveSyncPlugin extends Plugin {
       if (snap.groupId !== sh.groupId) continue;
       const local = { ...(await this.collectSharedFiles(sh.folder ?? "")), ...(await this.collectSharedBinaries(sh.folder ?? "")) };
       const base = sh.applied[m.actorFileId] ?? {};
-      for (const a of planApply(base, local, snap)) {
+      const plan = planApply(base, local, snap, sh.localTombstones ?? []);
+      const deletes = plan.filter((a) => a.op === "delete").length;
+      if (deletes >= 3) {
+        new Notice(`OD Sync 共用「${sh.name ?? ""}」：${m.email} 一次刪除 ${deletes} 檔，已擋下未套用，請確認對方 vault 是否正常`);
+      }
+      for (const a of plan) {
+        if (a.op === "delete" && deletes >= 3) continue;
         const bytes = a.binary
           ? Uint8Array.from(atob(a.content ?? ""), (c) => c.charCodeAt(0))
           : new TextEncoder().encode(a.content ?? "");

@@ -61,3 +61,11 @@ test("pairing carries group name and folder for multi-group separation", () => {
   assert.equal(p.folder, "家人");
   assert.equal(p.groupId, "g-2");
 });
+
+test("missing local md self-heals, own deletion sticks", () => {
+  // Remote unchanged, local copy gone (personal pull removed it): restore.
+  assert.deepEqual(planApply({ "x.md": "1" }, {}, snap({ "x.md": "1" })),
+    [{ op: "write", path: "x.md", content: "1" }]);
+  // Member deleted it themselves: do not resurrect.
+  assert.equal(planApply({ "x.md": "1" }, {}, snap({ "x.md": "1" }), ["x.md"]).length, 0);
+});
