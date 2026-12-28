@@ -220,6 +220,41 @@ export class DriveRemoteStore implements StorageProvider {
     return this.uploadRaw(flat, data, existingId, path);
   }
 
+  /** Shared mode: create a standalone actor file (no sync-folder parent). */
+  async createStandalone(name: string, data: Uint8Array): Promise<string> {
+    const boundary = `----od-sync-actor-${Date.now()}`;
+    const head = new TextEncoder().encode(
+      `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify({ name })}\r\n--${boundary}\r\nContent-Type: application/json\r\n\r\n`,
+    );
+    const tail = new TextEncoder().encode(`\r\n--${boundary}--`);
+    const body = new Uint8Array(head.length + data.length + tail.length);
+    body.set(head, 0); body.set(data, head.length); body.set(tail, head.length + data.length);
+    const res = await this.api("upload/drive/v3/files?uploadType=multipart", {
+      method: "POST",
+      headers: { "Content-Type": `multipart/related; boundary=${boundary}` },
+      body: bytesBody(body),
+    });
+    return res.json<{ id: string }>().id;
+  }
+
+  /** Shared mode: overwrite actor file in place; fileId never changes. */
+  async updateStandalone(id: string, data: Uint8Array): Promise<void> {
+    const res = await this.api(`upload/drive/v3/files/${id}?uploadType=media`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: bytesBody(data),
+    });
+    void res;
+  }
+
+  async shareFile(id: string, email: string): Promise<void> {
+    await this.api(`drive/v3/files/${id}/permissions?sendNotificationEmail=false`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ type: "user", role: "writer", emailAddress: email }),
+    });
+  }
+
   async download(driveId: string): Promise<Uint8Array> {
     const res = await this.api(`drive/v3/files/${driveId}?alt=media`);
     return new Uint8Array(res.arrayBuffer);

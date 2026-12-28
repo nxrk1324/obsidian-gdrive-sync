@@ -38,6 +38,7 @@ import {
   fetchGoogleAccountEmail,
 } from "./deviceflow";
 import { resolveGoogleCredentials } from "./shared-client";
+import { makeSnapshot, parseSnapshot, planApply, conflictCopyPath, isSharedPath, isSharedBinaryPath, SHARED_MAX_BINARY_BYTES, encodePairing, decodePairing } from "./shared";
 
 /** Production HTTP via Obsidian requestUrl: no CORS, mobile-safe. */
 const obsidianHttp: HttpFn = async (req) => {
@@ -85,6 +86,22 @@ interface Settings {
   pushOnClose: boolean;
   autoPushOnEdit: boolean;
   autoPushDelaySec: number;
+  shared?: SharedState;
+}
+
+interface SharedMember { email: string; name: string; actorFileId: string; }
+interface SharedState {
+  groupId: string;
+  ownActorFileId: string;
+  seq: number;
+  members: SharedMember[];
+  /** actorFileId -> last applied snapshot files (base for conflict checks) */
+  applied: Record<string, Record<string, string>>;
+  appliedBinaries?: Record<string, Record<string, string>>;
+  ownBinaries?: Record<string, string>;
+  ownFiles: string[];
+  /** path -> content as of last own push (ancestor for own edits) */
+  ownContents?: Record<string, string>;
 }
 
 const DEFAULT_SETTINGS: Settings = {
@@ -185,6 +202,9 @@ export default class GDriveSyncPlugin extends Plugin {
   private pollTimer: number | null = null;
   private syncing = false;
   private autoPush = new Debouncer(10_000, () => void this.runSync("push"));
+  private sharedAuto = new Debouncer(10_000, () => void this.sharedSync(false));
+  private sharedSyncing = false;
+  private sharedPollTimer: number | null = null;
   private statusBarEl: HTMLElement | null = null;
   status: SyncStatus = { ...initialStatus };
   /** Targets whose first-sync prompt was cancelled this session. */
@@ -242,13 +262,18 @@ export default class GDriveSyncPlugin extends Plugin {
       name: this.t("syncNow"),
       callback: () => void this.runSync("full", true),
     });
+    this.addCommand({ id: "shared-create", name: "OD Sync 共用：建立並邀請", callback: () => void this.sharedCreate() });
+    this.addCommand({ id: "shared-join", name: "OD Sync 共用：貼配對碼加入", callback: () => void this.sharedJoin() });
+    this.addCommand({ id: "shared-sync", name: "OD Sync 共用：立即同步", callback: () => void this.sharedSync(true) });
     this.addRibbonIcon("refresh-cw", "OD Sync", () =>
       void this.runSync("full", true),
     );
 
     this.autoPush.setDelay(this.settings.autoPushDelaySec * 1000);
+    this.sharedAuto.setDelay(this.settings.autoPushDelaySec * 1000);
     const scheduleAutoPush = () => {
       if (this.settings.autoPushOnEdit && !this.syncing) this.autoPush.schedule();
+      if (this.settings.shared && !this.sharedSyncing) this.sharedAuto.schedule();
     };
     this.registerEvent(this.app.vault.on("modify", scheduleAutoPush));
     this.registerEvent(this.app.vault.on("create", scheduleAutoPush));
@@ -256,14 +281,24 @@ export default class GDriveSyncPlugin extends Plugin {
     this.registerEvent(this.app.vault.on("rename", scheduleAutoPush));
 
     this.restartPolling();
+    if (this.settings.shared) {
+      const minutes = Math.min(30, Math.max(1, this.settings.pollMinutes));
+      this.sharedPollTimer = window.setInterval(() => void this.sharedSync(false), minutes * 60 * 1000);
+      this.registerInterval(this.sharedPollTimer);
+    }
     if (this.settings.pullOnOpen) {
       // Let the vault finish loading before the first pull.
-      this.app.workspace.onLayoutReady(() => void this.runSync("pull"));
+      this.app.workspace.onLayoutReady(() => {
+        void this.runSync("pull");
+        if (this.settings.shared) void this.sharedSync(false);
+      });
     }
   }
 
   onunload(): void {
     this.autoPush.cancel();
+    this.sharedAuto.cancel();
+    if (this.sharedPollTimer !== null) window.clearInterval(this.sharedPollTimer);
     if (this.pollTimer !== null) window.clearInterval(this.pollTimer);
     // Best effort: Obsidian does not wait for async work on close.
     // Anything unfinished is resumed from the journal on next open.
@@ -380,6 +415,161 @@ export default class GDriveSyncPlugin extends Plugin {
     }
   }
 
+
+  private googleDrive(): DriveRemoteStore | null {
+    const tg = this.settings.targets.find((x) => x.provider === "google-drive" && x.refreshToken);
+    if (!tg) { new Notice("OD Sync：請先登入 Google（共用模式重用已存 token，不需再次登入）"); return null; }
+    return new DriveRemoteStore({ ...tg, ...resolveGoogleCredentials(tg) }, obsidianHttp);
+  }
+  private ownEmail(): string {
+    return this.settings.targets.find((x) => x.provider === "google-drive")?.accountEmail ?? "";
+  }
+  private async collectSharedFiles(): Promise<Record<string, string>> {
+    const store = new VaultLocalStore(this.app, this.manifest.id);
+    const out: Record<string, string> = {};
+    for (const path of await store.list()) {
+      if (!isSharedPath(path, this.app.vault.configDir)) continue;
+      if (path.includes("(衝突副本")) continue;
+      out[path] = new TextDecoder().decode(await store.read(path));
+    }
+    return out;
+  }
+  private async collectSharedBinaries(): Promise<Record<string, string>> {
+    const store = new VaultLocalStore(this.app, this.manifest.id);
+    const out: Record<string, string> = {};
+    for (const path of await store.list()) {
+      if (!isSharedBinaryPath(path, this.app.vault.configDir)) continue;
+      if (path.includes("(衝突副本")) continue;
+      const bytes = await store.read(path);
+      if (bytes.byteLength > SHARED_MAX_BINARY_BYTES) {
+        new Notice(`OD Sync 共用：${path} 超過 10MB，附件未同步`);
+        continue;
+      }
+      let bin = "";
+      const chunk = 0x8000;
+      for (let i = 0; i < bytes.byteLength; i += chunk) {
+        bin += String.fromCharCode(...bytes.subarray(i, i + chunk));
+      }
+      out[path] = btoa(bin);
+    }
+    return out;
+  }
+  private async pushOwnActor(drive: DriveRemoteStore): Promise<void> {
+    const sh = this.settings.shared; if (!sh) return;
+    const files = await this.collectSharedFiles();
+    const binaries = await this.collectSharedBinaries();
+    const tombstones = sh.ownFiles.filter((p) => !(p in files) && !(p in binaries));
+    const bases: Record<string, string> = {};
+    for (const [path, content] of Object.entries(files)) {
+      let ancestor: string | undefined;
+      for (const appliedFiles of Object.values(sh.applied)) {
+        if (path in appliedFiles) ancestor = appliedFiles[path];
+      }
+      if (ancestor === undefined) ancestor = sh.ownContents?.[path];
+      if (ancestor !== undefined && ancestor !== content) bases[path] = ancestor;
+    }
+    const binaryBases: Record<string, string> = {};
+    for (const [path, content] of Object.entries(binaries)) {
+      let ancestor: string | undefined;
+      for (const appliedBin of Object.values(sh.appliedBinaries ?? {})) {
+        if (path in appliedBin) ancestor = appliedBin[path];
+      }
+      if (ancestor === undefined) ancestor = sh.ownBinaries?.[path];
+      if (ancestor !== undefined && ancestor !== content) binaryBases[path] = ancestor;
+    }
+    sh.seq += 1;
+    const snap = makeSnapshot(sh.groupId, this.ownEmail(), this.settings.deviceName, sh.seq, files, tombstones, bases, binaries, binaryBases);
+    await drive.updateStandalone(sh.ownActorFileId, new TextEncoder().encode(JSON.stringify(snap)));
+    sh.ownFiles = [...Object.keys(files), ...Object.keys(binaries)];
+    sh.ownContents = files;
+    sh.ownBinaries = binaries;
+    await this.saveData(this.settings);
+  }
+  async sharedCreate(): Promise<void> {
+    const drive = this.googleDrive(); if (!drive) return;
+    const email = await new PromptModal(this.app, "邀請成員 Gmail", "對方 Gmail").ask();
+    if (!email) return;
+    const groupId = this.settings.shared?.groupId ?? `g-${Date.now().toString(36)}`;
+    if (!this.settings.shared) {
+      const files = await this.collectSharedFiles();
+      const snap = makeSnapshot(groupId, this.ownEmail(), this.settings.deviceName, 1, files, []);
+      const id = await drive.createStandalone(`od-sync-actor-${groupId}`, new TextEncoder().encode(JSON.stringify(snap)));
+      this.settings.shared = { groupId, ownActorFileId: id, seq: 1, members: [], applied: {}, ownFiles: Object.keys(files) };
+    }
+    const sh = this.settings.shared;
+    await drive.shareFile(sh.ownActorFileId, email.trim());
+    await this.saveData(this.settings);
+    const code = encodePairing({ kind: "od-sync-pairing", groupId, inviterEmail: this.ownEmail(), inviterName: this.settings.deviceName, actorFileId: sh.ownActorFileId });
+    await new PromptModal(this.app, "配對碼（傳給對方貼上加入）", code, code).ask();
+    new Notice("OD Sync 共用：已建立並分享。對方加入後，記得用授權頁勾選對方同步檔一次。");
+  }
+  async sharedJoin(): Promise<void> {
+    const drive = this.googleDrive(); if (!drive) return;
+    const code = await new PromptModal(this.app, "貼上配對碼", "odsync-pair:...").ask();
+    if (!code) return;
+    let pairing; try { pairing = decodePairing(code); } catch { new Notice("OD Sync：配對碼無效"); return; }
+    if (!this.settings.shared) {
+      const files = await this.collectSharedFiles();
+      const snap = makeSnapshot(pairing.groupId, this.ownEmail(), this.settings.deviceName, 1, files, []);
+      const id = await drive.createStandalone(`od-sync-actor-${pairing.groupId}`, new TextEncoder().encode(JSON.stringify(snap)));
+      this.settings.shared = { groupId: pairing.groupId, ownActorFileId: id, seq: 1, members: [], applied: {}, ownFiles: Object.keys(files) };
+    }
+    const sh = this.settings.shared;
+    if (!sh.members.some((m) => m.actorFileId === pairing.actorFileId)) {
+      sh.members.push({ email: pairing.inviterEmail, name: pairing.inviterName, actorFileId: pairing.actorFileId });
+    }
+    if (pairing.inviterEmail) await drive.shareFile(sh.ownActorFileId, pairing.inviterEmail);
+    await this.saveData(this.settings);
+    const expect = encodeURIComponent(this.ownEmail());
+    window.open(`https://odsync.cnrstudio.cc/picker.html?expect=${expect}&q=od-sync-actor-${pairing.groupId}`);
+    new Notice("OD Sync 共用：請在授權頁確認登入 email 正確，勾選對方同步檔一次，回到 Obsidian 後執行「共用：立即同步」。你的配對碼也請回傳對方勾選。");
+    const myCode = encodePairing({ kind: "od-sync-pairing", groupId: pairing.groupId, inviterEmail: this.ownEmail(), inviterName: this.settings.deviceName, actorFileId: sh.ownActorFileId });
+    await new PromptModal(this.app, "你的配對碼（回傳對方）", myCode, myCode).ask();
+  }
+  async sharedSync(manual = false): Promise<void> {
+    if (this.sharedSyncing) return;
+    const drive = this.googleDrive(); if (!drive) return;
+    const sh = this.settings.shared;
+    if (!sh) { if (manual) new Notice("OD Sync 共用：尚未建立或加入共用"); return; }
+    this.sharedSyncing = true;
+    try { await this.sharedSyncInner(drive, sh, manual); }
+    finally { this.sharedSyncing = false; }
+  }
+  private async sharedSyncInner(drive: DriveRemoteStore, sh: SharedState, manual: boolean): Promise<void> {
+    const store = new VaultLocalStore(this.app, this.manifest.id);
+    let applied = 0;
+    for (const m of sh.members) {
+      let snap;
+      try {
+        snap = parseSnapshot(new TextDecoder().decode(await drive.download(m.actorFileId)));
+      } catch (e) {
+        new Notice(`OD Sync 共用：讀不到 ${m.email} 同步檔（可能未在授權頁勾選），請重新授權。${String(e)}`);
+        continue;
+      }
+      const local = { ...(await this.collectSharedFiles()), ...(await this.collectSharedBinaries()) };
+      const base = sh.applied[m.actorFileId] ?? {};
+      for (const a of planApply(base, local, snap)) {
+        const bytes = a.binary
+          ? Uint8Array.from(atob(a.content ?? ""), (c) => c.charCodeAt(0))
+          : new TextEncoder().encode(a.content ?? "");
+        if (a.op === "write") { await store.write(a.path, bytes); applied++; }
+        else if (a.op === "delete") { await store.remove(a.path); applied++; }
+        else if (a.op === "conflict-copy") {
+          await store.write(conflictCopyPath(a.path, snap.memberName || m.name), bytes);
+          new Notice(`OD Sync 共用衝突：${a.path} 兩邊都改過，對方版本存為衝突副本，本機未被覆蓋`);
+        } else {
+          new Notice(`OD Sync 共用：${a.path} 對方已刪除但你改過，保留本機未刪除`);
+        }
+      }
+      sh.applied[m.actorFileId] = snap.files;
+      sh.appliedBinaries = sh.appliedBinaries ?? {};
+      sh.appliedBinaries[m.actorFileId] = snap.binaries ?? {};
+    }
+    await this.pushOwnActor(drive);
+    await this.saveData(this.settings);
+    if (manual) new Notice(`OD Sync 共用同步完成：套用 ${applied} 項（含附件，單檔上限 10MB）`);
+  }
+
   /** Apply a conflict resolution choice, then sync so it propagates. */
   async resolveConflict(pair: ConflictPair, choice: ResolutionChoice): Promise<void> {
     const store = new VaultLocalStore(this.app, this.manifest.id);
@@ -397,6 +587,22 @@ export default class GDriveSyncPlugin extends Plugin {
     }
   }
 
+}
+
+
+class PromptModal extends Modal {
+  private resolveAsk: ((v: string | null) => void) | null = null;
+  constructor(app: App, private title: string, private placeholder: string, private initial = "") { super(app); }
+  ask(): Promise<string | null> { return new Promise((r) => { this.resolveAsk = r; this.open(); }); }
+  onOpen(): void {
+    this.titleEl.setText(this.title);
+    const input = this.contentEl.createEl("input", { type: "text", placeholder: this.placeholder, value: this.initial });
+    input.addClass("cnr-od-sync-prompt-input");
+    input.select();
+    new Setting(this.contentEl).addButton((b) => b.setButtonText("確定").setCta().onClick(() => { this.resolveAsk?.(input.value); this.close(); }))
+      .addButton((b) => b.setButtonText("取消").onClick(() => { this.resolveAsk?.(null); this.close(); }));
+  }
+  onClose(): void { this.contentEl.empty(); }
 }
 
 class FirstSyncModal extends Modal {
