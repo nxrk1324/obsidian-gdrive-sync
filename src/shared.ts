@@ -27,7 +27,7 @@ export interface ActorSnapshot {
 }
 
 export interface ApplyAction {
-  op: "write" | "delete" | "conflict-copy" | "keep-deleted-modified";
+  op: "write" | "delete" | "conflict-copy" | "delete-preserve-copy";
   path: string;
   content?: string;
   binary?: boolean;
@@ -86,10 +86,9 @@ export function parseSnapshot(text: string): ActorSnapshot {
  * - remote changed, local == base (or absent): write remote.
  * - remote changed, local also changed vs base and differs from remote:
  *   conflict-copy with remote content; local original untouched.
- * - remote tombstone, local == base: delete.
- * - remote tombstone, local modified vs base: keep local, report action
- *   keep-deleted-modified so UI can notify; deletion does NOT propagate
- *   over a local modification.
+ * - remote tombstone: authoritative delete (incl. originator with no
+ *   base entry); local modification preserved as conflict copy only.
+ * - localDeleted paths: never written back from any peer snapshot.
  * - remote unchanged: nothing, even if local changed (local change will
  *   go out through own actor file).
  */
@@ -101,6 +100,9 @@ export function planApply(
 ): ApplyAction[] {
   const actions: ApplyAction[] = [];
   for (const [path, content] of Object.entries(remote.files)) {
+    // Deletion is authoritative: a path this member deleted never comes
+    // back from a stale peer snapshot, even if the peer edited it after.
+    if (localDeleted.includes(path)) continue;
     if (base[path] === content) {
       // Self-heal: remote unchanged but local copy missing (e.g. removed by
       // personal-mode pull) -> restore, unless this member deleted it
@@ -121,7 +123,7 @@ export function planApply(
   for (const [path, content] of Object.entries(remote.binaries ?? {})) {
     const b = remote.binaryBases?.[path];
     if (local[path] === content) continue;
-    if (local[path] === undefined && localDeleted.includes(path)) continue;
+    if (localDeleted.includes(path)) continue;
     if (local[path] === undefined || local[path] === b) {
       actions.push({ op: "write", path, content, binary: true });
     } else if (b !== undefined || local[path] !== undefined) {
@@ -132,10 +134,16 @@ export function planApply(
   }
   for (const path of remote.tombstones) {
     if (local[path] === undefined) continue;
-    if (local[path] === base[path]) {
-      actions.push({ op: "delete", path });
-    } else if (base[path] !== undefined) {
-      actions.push({ op: "keep-deleted-modified", path });
+    const binary = SHARED_BINARY_EXT.test(path);
+    if (base[path] !== undefined && local[path] !== base[path]) {
+      // Deleted remotely but modified locally: deletion wins for the
+      // original path (no resurrection), local edit preserved as a
+      // conflict copy which is excluded from shared sync.
+      actions.push({ op: "delete-preserve-copy", path, content: local[path], binary });
+    } else {
+      // Includes base===undefined: the originator of a file has no base
+      // entry in the deleter's snapshot, but the tombstone still applies.
+      actions.push({ op: "delete", path, binary });
     }
   }
   return actions;

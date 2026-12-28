@@ -91,6 +91,11 @@ interface Settings {
 }
 
 interface SharedMember { email: string; name: string; actorFileId: string; }
+interface PendingDiff {
+  op: "delete" | "delete-preserve-copy" | "conflict-copy";
+  path: string; content?: string; binary?: boolean;
+  memberEmail: string; memberName: string; actorFileId: string;
+}
 interface SharedState {
   groupId: string;
   name?: string;
@@ -106,6 +111,13 @@ interface SharedState {
   ownFiles: string[];
   /** Paths this member deleted locally; never self-heal these back. */
   localTombstones?: string[];
+  /** Tombstones in last uploaded own snapshot; undefined = unknown (push once). */
+  lastPushedTombstones?: string[];
+  /** Diff marks awaiting user confirmation (delete/conflict never auto). */
+  pending?: PendingDiff[];
+  /** path+actor keys user dismissed; not re-marked. */
+  dismissedDiffs?: string[];
+  lastDiff?: { at: number; added: string[]; modified: string[]; deleted: string[]; conflict: string[] };
   /** path -> content as of last own push (ancestor for own edits) */
   ownContents?: Record<string, string>;
 }
@@ -277,6 +289,7 @@ export default class GDriveSyncPlugin extends Plugin {
     this.addCommand({ id: "shared-create", name: "共用：建立並邀請", callback: () => void this.sharedCreate() });
     this.addCommand({ id: "shared-join", name: "共用：貼配對碼加入", callback: () => void this.sharedJoin() });
     this.addCommand({ id: "shared-sync", name: "共用：立即同步", callback: () => void this.sharedSync(true) });
+    this.addCommand({ id: "shared-apply-pending", name: "共用：套用待確認差異（刪除／衝突）", callback: () => void this.applyPendingDiffs() });
     this.addRibbonIcon("refresh-cw", "OD Sync", () =>
       void this.runSync("full", true),
     );
@@ -284,13 +297,29 @@ export default class GDriveSyncPlugin extends Plugin {
     this.autoPush.setDelay(this.settings.autoPushDelaySec * 1000);
     this.sharedAuto.setDelay(this.settings.autoPushDelaySec * 1000);
     const scheduleAutoPush = () => {
-      if (this.settings.autoPushOnEdit && !this.syncing) this.autoPush.schedule();
-      if (this.sharedGroups().length && !this.sharedSyncing) this.sharedAuto.schedule();
+      // Writes made by a sync itself (personal or shared) must not
+      // retrigger auto sync; that ping-pong was the endless-sync loop.
+      if (this.syncing || this.sharedSyncing) return;
+      if (this.settings.autoPushOnEdit) this.autoPush.schedule();
+      if (this.sharedGroups().length) this.sharedAuto.schedule();
     };
     this.registerEvent(this.app.vault.on("modify", scheduleAutoPush));
-    this.registerEvent(this.app.vault.on("create", scheduleAutoPush));
-    this.registerEvent(this.app.vault.on("delete", scheduleAutoPush));
-    this.registerEvent(this.app.vault.on("rename", scheduleAutoPush));
+    this.registerEvent(this.app.vault.on("create", (file) => {
+      // Local recreation clears own tombstone for that path.
+      if (!this.sharedSyncing) this.recordSharedPath(file.path, false);
+      scheduleAutoPush();
+    }));
+    this.registerEvent(this.app.vault.on("delete", (file) => {
+      // Record deletion immediately, not at next push: otherwise a peer
+      // syncing in between pushes the file back and it resurrects here.
+      this.recordSharedPath(file.path, true);
+      scheduleAutoPush();
+    }));
+    this.registerEvent(this.app.vault.on("rename", (file, oldPath) => {
+      this.recordSharedPath(oldPath, true);
+      if (!this.sharedSyncing) this.recordSharedPath(file.path, false);
+      scheduleAutoPush();
+    }));
 
     this.restartPolling();
     if (this.sharedGroups().length) {
@@ -436,6 +465,21 @@ export default class GDriveSyncPlugin extends Plugin {
   private ownEmail(): string {
     return this.settings.targets.find((x) => x.provider === "google-drive")?.accountEmail ?? "";
   }
+  private recordSharedPath(path: string, deleted: boolean): void {
+    let changed = false;
+    for (const sh of this.sharedGroups()) {
+      const prefix = sh.folder ? sh.folder + "/" : "";
+      if (prefix && !path.startsWith(prefix)) continue;
+      const rel = prefix ? path.slice(prefix.length) : path;
+      if (rel.includes("(衝突副本")) continue;
+      if (!isSharedPath(rel, this.app.vault.configDir) && !isSharedBinaryPath(rel, this.app.vault.configDir)) continue;
+      const cur = sh.localTombstones ?? [];
+      if (deleted && !cur.includes(rel)) { sh.localTombstones = [...cur, rel]; changed = true; }
+      if (!deleted && cur.includes(rel)) { sh.localTombstones = cur.filter((x) => x !== rel); changed = true; }
+    }
+    if (changed) void this.saveData(this.settings);
+  }
+
   sharedGroups(): SharedState[] { return this.settings.sharedGroups ?? []; }
   pairingCodeFor(sh: SharedState): string {
     return encodePairing({ kind: "od-sync-pairing", groupId: sh.groupId, groupName: sh.name ?? "共用", folder: sh.folder ?? "", inviterEmail: this.ownEmail(), inviterName: this.settings.deviceName, actorFileId: sh.ownActorFileId });
@@ -475,7 +519,13 @@ export default class GDriveSyncPlugin extends Plugin {
   private async pushOwnActor(drive: DriveRemoteStore, sh: SharedState): Promise<void> {
     const files = await this.collectSharedFiles(sh.folder ?? "");
     const binaries = await this.collectSharedBinaries(sh.folder ?? "");
-    const tombstones = sh.ownFiles.filter((p) => !(p in files) && !(p in binaries));
+    // Tombstones persist in every own snapshot until the path is locally
+    // recreated. Previously they dropped after one push, so a peer that
+    // synced late never saw the deletion and pushed the file back.
+    const tombstones = [...new Set([
+      ...sh.ownFiles.filter((p) => !(p in files) && !(p in binaries)),
+      ...(sh.localTombstones ?? []).filter((p) => !(p in files) && !(p in binaries)),
+    ])];
     const bases: Record<string, string> = {};
     for (const [path, content] of Object.entries(files)) {
       let ancestor: string | undefined;
@@ -494,14 +544,29 @@ export default class GDriveSyncPlugin extends Plugin {
       if (ancestor === undefined) ancestor = sh.ownBinaries?.[path];
       if (ancestor !== undefined && ancestor !== content) binaryBases[path] = ancestor;
     }
+    const sameRecord = (a?: Record<string, string>, b?: Record<string, string>) =>
+      a !== undefined && b !== undefined &&
+      Object.keys(a).length === Object.keys(b).length &&
+      Object.entries(a).every(([k, v]) => b[k] === v);
+    const unchanged = sameRecord(sh.ownContents, files) &&
+      sameRecord(sh.ownBinaries ?? {}, binaries) &&
+      sh.lastPushedTombstones !== undefined &&
+      sh.lastPushedTombstones.length === tombstones.length &&
+      sh.lastPushedTombstones.every((t) => tombstones.includes(t));
+    sh.ownFiles = [...Object.keys(files), ...Object.keys(binaries)];
+    sh.localTombstones = tombstones;
+    sh.ownContents = files;
+    sh.ownBinaries = binaries;
+    if (unchanged) {
+      // Loop damping: content unchanged -> no upload, no seq bump, so a
+      // peer polling sees a stable snapshot and idle sync stays idle.
+      await this.saveData(this.settings);
+      return;
+    }
     sh.seq += 1;
     const snap = makeSnapshot(sh.groupId, this.ownEmail(), this.settings.deviceName, sh.seq, files, tombstones, bases, binaries, binaryBases);
     await drive.updateStandalone(sh.ownActorFileId, new TextEncoder().encode(JSON.stringify(snap)));
-    sh.ownFiles = [...Object.keys(files), ...Object.keys(binaries)];
-    sh.localTombstones = [...new Set([...(sh.localTombstones ?? []), ...tombstones])]
-      .filter((p) => !(p in files) && !(p in binaries));
-    sh.ownContents = files;
-    sh.ownBinaries = binaries;
+    sh.lastPushedTombstones = tombstones;
     await this.saveData(this.settings);
   }
   async sharedCreate(existing?: SharedState): Promise<void> {
@@ -570,6 +635,7 @@ export default class GDriveSyncPlugin extends Plugin {
     const store = new VaultLocalStore(this.app, this.manifest.id);
     const prefix = sh.folder ? sh.folder + "/" : "";
     let applied = 0;
+    const memberSnaps: ReturnType<typeof parseSnapshot>[] = [];
     for (const m of sh.members) {
       let snap;
       try {
@@ -579,34 +645,95 @@ export default class GDriveSyncPlugin extends Plugin {
         continue;
       }
       if (snap.groupId !== sh.groupId) continue;
+      memberSnaps.push(snap);
       const local = { ...(await this.collectSharedFiles(sh.folder ?? "")), ...(await this.collectSharedBinaries(sh.folder ?? "")) };
       const base = sh.applied[m.actorFileId] ?? {};
       const plan = planApply(base, local, snap, sh.localTombstones ?? []);
-      const deletes = plan.filter((a) => a.op === "delete").length;
-      if (deletes >= 3) {
-        new Notice(`OD Sync 共用「${sh.name ?? ""}」：${m.email} 一次刪除 ${deletes} 檔，已擋下未套用，請確認對方 vault 是否正常`);
-      }
+      // Diff marking: safe additions/updates auto-apply; deletions and
+      // conflicts are only marked pending until the user confirms.
+      const diff = { added: [] as string[], modified: [] as string[], deleted: [] as string[], conflict: [] as string[] };
+      let newPending = 0;
       for (const a of plan) {
-        if (a.op === "delete" && deletes >= 3) continue;
-        const bytes = a.binary
-          ? Uint8Array.from(atob(a.content ?? ""), (c) => c.charCodeAt(0))
-          : new TextEncoder().encode(a.content ?? "");
-        if (a.op === "write") { await store.write(prefix + a.path, bytes); applied++; }
-        else if (a.op === "delete") { await store.remove(prefix + a.path); applied++; }
-        else if (a.op === "conflict-copy") {
-          await store.write(prefix + conflictCopyPath(a.path, snap.memberName || m.name), bytes);
-          new Notice(`OD Sync 共用衝突：${a.path} 兩邊都改過，對方版本存為衝突副本，本機未被覆蓋`);
+        if (a.op === "write") {
+          if (local[a.path] === undefined) diff.added.push(a.path); else diff.modified.push(a.path);
+          const bytes = a.binary
+            ? Uint8Array.from(atob(a.content ?? ""), (c) => c.charCodeAt(0))
+            : new TextEncoder().encode(a.content ?? "");
+          await store.write(prefix + a.path, bytes); applied++;
         } else {
-          new Notice(`OD Sync 共用：${a.path} 對方已刪除但你改過，保留本機未刪除`);
+          if (a.op === "conflict-copy") diff.conflict.push(a.path); else diff.deleted.push(a.path);
+          const key = `${a.op}:${a.path}:${m.actorFileId}`;
+          sh.pending = sh.pending ?? [];
+          if ((sh.dismissedDiffs ?? []).includes(key)) continue;
+          if (!sh.pending.some((x) => `${x.op}:${x.path}:${x.actorFileId}` === key)) {
+            sh.pending.push({ op: a.op, path: a.path, content: a.content, binary: a.binary, memberEmail: m.email, memberName: snap.memberName || m.name, actorFileId: m.actorFileId });
+            newPending++;
+          }
         }
       }
+      sh.lastDiff = { at: Date.now(), ...diff };
+      if (newPending) {
+        new Notice(`OD Sync 共用「${sh.name ?? ""}」差異標記：新增 ${diff.added.length}、修改 ${diff.modified.length} 已自動套用；刪除 ${diff.deleted.length}、衝突 ${diff.conflict.length} 待你在設定頁確認，未自動刪除或覆蓋`);
+      }
+      sh.localTombstones = [...new Set([...(sh.localTombstones ?? []), ...snap.tombstones])];
       sh.applied[m.actorFileId] = snap.files;
       sh.appliedBinaries = sh.appliedBinaries ?? {};
       sh.appliedBinaries[m.actorFileId] = snap.binaries ?? {};
     }
+    // Drop obsolete pending deletes (file already gone locally).
+    const localNow = { ...(await this.collectSharedFiles(sh.folder ?? "")), ...(await this.collectSharedBinaries(sh.folder ?? "")) };
+    sh.pending = (sh.pending ?? []).filter((x) => x.op === "conflict-copy" || localNow[x.path] !== undefined);
+    // Tombstone expiry: once every member snapshot no longer contains the
+    // path, deletion is fully acknowledged; clear it so recreating the
+    // same filename later propagates instead of being blocked forever.
+    if (memberSnaps.length && memberSnaps.length === sh.members.length) {
+      sh.localTombstones = (sh.localTombstones ?? []).filter((path) =>
+        localNow[path] !== undefined ||
+        memberSnaps.some((snap) => path in snap.files || path in (snap.binaries ?? {})) ||
+        (sh.pending ?? []).some((x) => x.path === path));
+    }
     await this.pushOwnActor(drive, sh);
     await this.saveData(this.settings);
     return applied;
+  }
+
+  async applyPendingDiffs(only?: PendingDiff): Promise<void> {
+    const store = new VaultLocalStore(this.app, this.manifest.id);
+    let done = 0;
+    for (const sh of this.sharedGroups()) {
+      const prefix = sh.folder ? sh.folder + "/" : "";
+      const items = only ? (sh.pending ?? []).filter((x) => x === only) : [...(sh.pending ?? [])];
+      for (const item of items) {
+        const bytes = item.binary
+          ? Uint8Array.from(atob(item.content ?? ""), (c) => c.charCodeAt(0))
+          : new TextEncoder().encode(item.content ?? "");
+        if (item.op === "conflict-copy") {
+          await store.write(prefix + conflictCopyPath(item.path, item.memberName), bytes);
+        } else {
+          if (item.op === "delete-preserve-copy") {
+            await store.write(prefix + conflictCopyPath(item.path, this.settings.deviceName), bytes);
+          }
+          await store.remove(prefix + item.path);
+          sh.localTombstones = [...new Set([...(sh.localTombstones ?? []), item.path])];
+        }
+        sh.pending = (sh.pending ?? []).filter((x) => x !== item);
+        done++;
+      }
+    }
+    await this.saveData(this.settings);
+    new Notice(`OD Sync 共用：已套用 ${done} 項待確認差異`);
+    if (done) void this.sharedSync(false);
+  }
+
+  async dismissPendingDiff(item: PendingDiff): Promise<void> {
+    for (const sh of this.sharedGroups()) {
+      if (!(sh.pending ?? []).includes(item)) continue;
+      sh.pending = (sh.pending ?? []).filter((x) => x !== item);
+      const key = `${item.op}:${item.path}:${item.actorFileId}`;
+      sh.dismissedDiffs = [...new Set([...(sh.dismissedDiffs ?? []), key])];
+    }
+    await this.saveData(this.settings);
+    new Notice(`OD Sync 共用：已略過 ${item.path}，不再標記`);
   }
 
   /** Apply a conflict resolution choice, then sync so it propagates. */
@@ -1095,6 +1222,25 @@ class SettingTab extends PluginSettingTab {
           new Notice("OD Sync：邀請碼已複製");
         }))
         .addButton((b) => b.setButtonText("邀請新成員").onClick(() => void plugin.sharedCreate(sh)));
+      if (sh.lastDiff) {
+        const d = sh.lastDiff;
+        new Setting(card)
+          .setName("最近差異標記")
+          .setDesc(`新增 ${d.added.length}（${d.added.join("、") || "無"}）・修改 ${d.modified.length}（${d.modified.join("、") || "無"}）・刪除 ${d.deleted.length}（${d.deleted.join("、") || "無"}）・衝突 ${d.conflict.length}（${d.conflict.join("、") || "無"}）。新增與安全修改自動套用，刪除與衝突需確認。`);
+      }
+      for (const item of sh.pending ?? []) {
+        const label = item.op === "conflict-copy" ? "衝突" : "刪除";
+        new Setting(card)
+          .setName(`待確認${label}：${item.path}`)
+          .setDesc(`來自 ${item.memberEmail}。確認前不會刪除或覆蓋你的檔案。`)
+          .addButton((b) => b.setButtonText("套用").setCta().onClick(async () => { await plugin.applyPendingDiffs(item); this.display(); }))
+          .addButton((b) => b.setButtonText("略過").onClick(async () => { await plugin.dismissPendingDiff(item); this.display(); }));
+      }
+      if ((sh.pending ?? []).length > 1) {
+        new Setting(card)
+          .setName(`待確認差異共 ${(sh.pending ?? []).length} 項`)
+          .addButton((b) => b.setButtonText("全部套用").onClick(async () => { await plugin.applyPendingDiffs(); this.display(); }));
+      }
     }
     new Setting(containerEl)
       .setName("建立新群組／加入群組")

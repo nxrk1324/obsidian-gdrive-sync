@@ -18,12 +18,20 @@ test("both changed -> conflict copy, local untouched", () => {
   assert.equal(conflictCopyPath("x.md", "A"), "x (衝突副本 A).md");
 });
 
-test("delete propagates only when local unmodified", () => {
+test("tombstone is authoritative, modified local preserved as copy", () => {
   assert.equal(planApply({ "x.md": "1" }, { "x.md": "1" }, snap({}, ["x.md"]))[0].op, "delete");
-  assert.equal(
-    planApply({ "x.md": "1" }, { "x.md": "edited" }, snap({}, ["x.md"]))[0].op,
-    "keep-deleted-modified",
-  );
+  const a = planApply({ "x.md": "1" }, { "x.md": "edited" }, snap({}, ["x.md"]));
+  assert.deepEqual(a, [{ op: "delete-preserve-copy", path: "x.md", content: "edited", binary: false }]);
+  // Originator case: deleter snapshot base has no entry, still deletes.
+  assert.equal(planApply({}, { "x.md": "1" }, snap({}, ["x.md"]))[0].op, "delete");
+});
+
+test("locally deleted path never resurrects from stale peer", () => {
+  // Peer still has the file, unchanged or edited after deletion.
+  assert.equal(planApply({ "x.md": "1" }, {}, snap({ "x.md": "1" }), ["x.md"]).length, 0);
+  assert.equal(planApply({ "x.md": "1" }, {}, snap({ "x.md": "edited" }), ["x.md"]).length, 0);
+  const bin = makeSnapshot("g1","b@example.com","B",2,{},[],{}, {"img.png":"QQ=="}, {});
+  assert.equal(planApply({}, {}, bin, ["img.png"]).length, 0);
 });
 
 test("unchanged remote does nothing", () => {
