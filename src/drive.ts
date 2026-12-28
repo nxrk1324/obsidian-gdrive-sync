@@ -220,11 +220,41 @@ export class DriveRemoteStore implements StorageProvider {
     return this.uploadRaw(flat, data, existingId, path);
   }
 
-  /** Shared mode: create a standalone actor file (no sync-folder parent). */
+  private odSyncFolderId: string | null = null;
+  /** Find-or-create the "OD Sync" folder that holds shared actor files,
+   *  so they never scatter across the Drive home page. */
+  async ensureOdSyncFolder(): Promise<string> {
+    if (this.odSyncFolderId) return this.odSyncFolderId;
+    const q = encodeURIComponent("name='OD Sync' and mimeType='application/vnd.google-apps.folder' and trashed=false");
+    const found = await this.api(`drive/v3/files?q=${q}&fields=files(id)`);
+    const existing = found.json<{ files: { id: string }[] }>().files[0]?.id;
+    if (existing) { this.odSyncFolderId = existing; return existing; }
+    const res = await this.api("drive/v3/files", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: "OD Sync", mimeType: "application/vnd.google-apps.folder" }),
+    });
+    this.odSyncFolderId = res.json<{ id: string }>().id;
+    return this.odSyncFolderId;
+  }
+
+  /** Move an existing actor file into the OD Sync folder (id unchanged,
+   *  sharing/Picker authorization unaffected). No-op if already there. */
+  async fileActorInOdSyncFolder(id: string): Promise<void> {
+    const folderId = await this.ensureOdSyncFolder();
+    const meta = await this.api(`drive/v3/files/${id}?fields=parents`);
+    const parents = meta.json<{ parents?: string[] }>().parents ?? [];
+    if (parents.includes(folderId)) return;
+    const remove = parents.length ? `&removeParents=${parents.join(",")}` : "";
+    await this.api(`drive/v3/files/${id}?addParents=${folderId}${remove}`, { method: "PATCH" });
+  }
+
+  /** Shared mode: create actor file inside the OD Sync folder. */
   async createStandalone(name: string, data: Uint8Array): Promise<string> {
+    const folderId = await this.ensureOdSyncFolder();
     const boundary = `----od-sync-actor-${Date.now()}`;
     const head = new TextEncoder().encode(
-      `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify({ name })}\r\n--${boundary}\r\nContent-Type: application/json\r\n\r\n`,
+      `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify({ name, parents: [folderId] })}\r\n--${boundary}\r\nContent-Type: application/json\r\n\r\n`,
     );
     const tail = new TextEncoder().encode(`\r\n--${boundary}--`);
     const body = new Uint8Array(head.length + data.length + tail.length);

@@ -588,6 +588,7 @@ export default class GDriveSyncPlugin extends Plugin {
       await this.saveData(this.settings);
       return;
     }
+    await drive.fileActorInOdSyncFolder(sh.ownActorFileId).catch(() => {});
     sh.seq += 1;
     const snap = makeSnapshot(sh.groupId, this.ownEmail(), this.settings.deviceName, sh.seq, files, tombstones, bases, binaries, binaryBases);
     await drive.updateStandalone(sh.ownActorFileId, new TextEncoder().encode(JSON.stringify(snap)));
@@ -600,7 +601,14 @@ export default class GDriveSyncPlugin extends Plugin {
     if (!sh) {
       const name = await new PromptModal(this.app, "共用群組名稱", "群組名稱").ask();
       if (!name?.trim()) return;
-      const folder = name.trim().replace(/[\\/:*?"<>|]/g, "-");
+      const scope = await new ChoiceModal(this.app, "共用範圍", [["整個 vault", "whole"], ["指定資料夾", "folder"]]).ask();
+      if (!scope) return;
+      let folder = "";
+      if (scope === "folder") {
+        const picked = await new PromptModal(this.app, "指定資料夾", "資料夾名稱", name.trim()).ask();
+        if (!picked?.trim()) return;
+        folder = picked.trim().replace(/^\/+|\/+$/g, "");
+      }
       const email = await new PromptModal(this.app, "邀請成員 Gmail", "對方 Gmail").ask();
       if (!email) return;
       const groupId = `g-${Date.now().toString(36)}`;
@@ -851,6 +859,24 @@ class PromptModal extends Modal {
   onClose(): void { this.contentEl.empty(); }
 }
 
+class ChoiceModal extends Modal {
+  private resolveAsk: ((v: string | null) => void) | null = null;
+  constructor(app: App, private title: string, private options: Array<[string, string]>) { super(app); }
+  ask(): Promise<string | null> { return new Promise((r) => { this.resolveAsk = r; this.open(); }); }
+  onOpen(): void {
+    this.titleEl.setText(this.title);
+    const row = new Setting(this.contentEl);
+    this.options.forEach(([label, value], i) => {
+      row.addButton((b) => {
+        b.setButtonText(label).onClick(() => { this.resolveAsk?.(value); this.close(); });
+        if (i === 0) b.setCta();
+      });
+    });
+    row.addButton((b) => b.setButtonText("取消").onClick(() => { this.resolveAsk?.(null); this.close(); }));
+  }
+  onClose(): void { this.contentEl.empty(); }
+}
+
 const TUTORIAL_URL = "https://github.com/nxrk1324/obsidian-gdrive-sync/blob/main/docs/%E4%BD%BF%E7%94%A8%E8%AA%92%E6%98%8E.md";
 
 class TutorialModal extends Modal {
@@ -860,9 +886,9 @@ class TutorialModal extends Modal {
     const steps: Array<[string, string]> = [
       ["1. 登入", "設定 → OD Sync → Sign in。小視窗顯示代碼（已自動複製），按「開啟授權頁」貼上代碼，選自己的 Google 帳號按允許。每台裝置做一次。"],
       ["2. 個人同步", "登入後自動同步：開啟拉取、編輯後約 10 秒推送、定時輪詢。手動指令（Ctrl+P）：立即拉取／立即推送／立即同步。"],
-      ["3. 建立共用群組", "設定 → OD Sync → 共用群組 → 建立並邀請 → 輸入群組名稱 → 輸入對方 Gmail。邀請碼自動複製，傳給對方。"],
+      ["3. 建立共用群組", "設定 → OD Sync → 共用群組 → 建立並邀請 → 輸入群組名稱 → 選共用範圍（預設整個 vault，也可指定資料夾）→ 輸入對方 Gmail。邀請碼自動複製，傳給對方。"],
       ["4. 對方加入", "對方：共用群組 → 貼邀請碼加入。授權頁確認顯示自己的 email，勾選同步檔按允許。對方回傳他的邀請碼，你也貼上加入並勾選一次。之後不用再勾。"],
-      ["5. 日常使用", "筆記和圖片放進群組同名資料夾，自動同步。附件單檔上限 10MB。不同群組是不同資料夾，互不干擾。"],
+      ["5. 日常使用", "整個 vault 群組：所有筆記圖片自動同步。指定資料夾群組：只同步該資料夾。附件單檔上限 10MB。"],
       ["6. 衝突與刪除", "兩邊同時改同一篇：產生衝突副本，兩份都保留。對方刪了檔案：你的先保留，左邊出現垃圾桶 icon，開啟筆記按「套用」才刪除、「略過」保留。"],
     ];
     for (const [title, body] of steps) {
@@ -1375,7 +1401,7 @@ class SettingTab extends PluginSettingTab {
         }
       }
       new Setting(card)
-        .setName("同步資料夾")
+        .setName("共用範圍")
         .setDesc(sh.folder || "整個 vault");
       new Setting(card)
         .setName("成員")
