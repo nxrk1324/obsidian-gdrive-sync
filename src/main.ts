@@ -616,7 +616,7 @@ export default class GDriveSyncPlugin extends Plugin {
     }
     await this.saveData(this.settings);
     const code = this.pairingCodeFor(sh);
-    await new PromptModal(this.app, "邀請碼", code, code).ask();
+    await new PromptModal(this.app, "邀請碼（已複製）", code, code, true).ask();
     new Notice("OD Sync 共用：已建立");
   }
   async sharedJoin(): Promise<void> {
@@ -641,7 +641,7 @@ export default class GDriveSyncPlugin extends Plugin {
     const expect = encodeURIComponent(this.ownEmail());
     window.open(`https://odsync.cnrstudio.cc/picker.html?expect=${expect}&q=od-sync-actor-${pairing.groupId}`);
     new Notice(`OD Sync 共用「${sh.name}」：請在授權頁勾選對方同步檔`);
-    await new PromptModal(this.app, "你的邀請碼", this.pairingCodeFor(sh), this.pairingCodeFor(sh)).ask();
+    await new PromptModal(this.app, "你的邀請碼（已複製）", this.pairingCodeFor(sh), this.pairingCodeFor(sh), true).ask();
   }
   async sharedSync(manual = false): Promise<void> {
     if (this.sharedSyncing) return;
@@ -836,15 +836,46 @@ export default class GDriveSyncPlugin extends Plugin {
 
 class PromptModal extends Modal {
   private resolveAsk: ((v: string | null) => void) | null = null;
-  constructor(app: App, private title: string, private placeholder: string, private initial = "") { super(app); }
+  constructor(app: App, private title: string, private placeholder: string, private initial = "", private autoCopy = false) { super(app); }
   ask(): Promise<string | null> { return new Promise((r) => { this.resolveAsk = r; this.open(); }); }
   onOpen(): void {
     this.titleEl.setText(this.title);
     const input = this.contentEl.createEl("input", { type: "text", placeholder: this.placeholder, value: this.initial });
     input.addClass("cnr-od-sync-prompt-input");
     input.select();
+    if (this.autoCopy && this.initial) void navigator.clipboard.writeText(this.initial).then(() => new Notice("代碼已複製。")).catch(() => {});
     new Setting(this.contentEl).addButton((b) => b.setButtonText("確定").setCta().onClick(() => { this.resolveAsk?.(input.value); this.close(); }))
       .addButton((b) => b.setButtonText("取消").onClick(() => { this.resolveAsk?.(null); this.close(); }));
+  }
+  onClose(): void { this.contentEl.empty(); }
+}
+
+class SignInCodeModal extends Modal {
+  private statusEl: HTMLElement | null = null;
+  constructor(app: App, private plugin: GDriveSyncPlugin, private userCode: string, private verificationUrl: string) { super(app); }
+  onOpen(): void {
+    const t = this.plugin.t;
+    this.titleEl.setText(t("signInCodeTitle"));
+    const c = this.contentEl;
+    c.createDiv({ cls: "cnr-od-sync-signin-code", text: this.userCode });
+    c.createDiv({ cls: "cnr-od-sync-signin-hint", text: t("signInCodeHint") });
+    this.statusEl = c.createDiv({ cls: "cnr-od-sync-signin-status", text: t("waitingApproval") });
+    // Copy immediately so the user only pastes on the approval page.
+    void navigator.clipboard.writeText(this.userCode).catch(() => {});
+    new Setting(c)
+      .addButton((b) => b.setButtonText(t("openApprovalPage")).setCta().onClick(() => {
+        // Ask for a small popup window; the OS/browser may still open a
+        // normal tab — window size is ultimately the browser's call.
+        window.open(this.verificationUrl, "_blank", "popup,width=520,height=680");
+      }))
+      .addButton((b) => b.setButtonText(t("copyCodeOpen")).onClick(async () => {
+        await navigator.clipboard.writeText(this.userCode).catch(() => {});
+        new Notice(t("codeCopied"));
+      }));
+  }
+  setDone(text: string): void {
+    this.statusEl?.setText(text);
+    window.setTimeout(() => this.close(), 900);
   }
   onClose(): void { this.contentEl.empty(); }
 }
@@ -1403,25 +1434,17 @@ class SettingTab extends PluginSettingTab {
               return;
             }
             b.setDisabled(true);
+            let codeModal: SignInCodeModal | null = null;
             try {
               const code = isGoogle
                 ? await requestGoogleDeviceCode(creds.clientId, { httpFn: obsidianHttp })
                 : await requestMicrosoftDeviceCode(creds.clientId, target.tenant, {
                     httpFn: obsidianHttp,
                   });
-              statusEl.empty();
-              statusEl.appendText(t("enterCodeAt", { url: code.verificationUrl }));
-              statusEl.createEl("strong", { cls: "cnr-od-sync-code", text: code.userCode });
-              const copyBtn = statusEl.createEl("button", {
-                cls: "cnr-od-sync-copy-btn",
-                text: t("copyCodeOpen"),
-              });
-              copyBtn.onclick = async () => {
-                await navigator.clipboard.writeText(code.userCode).catch(() => {});
-                new Notice(t("codeCopied"));
-              };
-              // Open the verification page exactly once.
-              window.open(code.verificationUrl, "_blank");
+              // Modal on top: code auto-copied, browser opens only when the
+              // user presses the button (small popup requested).
+              codeModal = new SignInCodeModal(this.app, this.plugin, code.userCode, code.verificationUrl);
+              codeModal.open();
               target.refreshToken = await pollForRefreshToken(
                 target.provider,
                 { clientId: creds.clientId, clientSecret: creds.clientSecret, tenant: target.tenant },
@@ -1436,6 +1459,7 @@ class SettingTab extends PluginSettingTab {
                 );
               }
               await this.plugin.saveData(s);
+              codeModal?.setDone(t("signedInNotice"));
               statusEl.setText(
                 target.accountEmail
                   ? t("signedInAs", { email: target.accountEmail })
@@ -1444,6 +1468,7 @@ class SettingTab extends PluginSettingTab {
               new Notice(t("signedInNotice"));
               this.rerender();
             } catch (e) {
+              codeModal?.setDone(t("signInFailedStatus", { error: String(e) }));
               statusEl.setText(t("signInFailedStatus", { error: String(e) }));
               new Notice(t("signInFailed", { error: String(e) }));
             } finally {

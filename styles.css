@@ -127,3 +127,14 @@
 }
 .od-pending-banner-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .od-pending-banner-row span { flex: 1 1 auto; }
+
+.cnr-od-sync-signin-code {
+  font-size: 2em;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  text-align: center;
+  user-select: all;
+  padding: 12px 0 4px;
+}
+.cnr-od-sync-signin-hint { text-align: center; color: var(--text-muted); }
+.cnr-od-sync-signin-status { text-align: center; padding-top: 8px; }
